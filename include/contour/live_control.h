@@ -63,6 +63,8 @@ bool status_is_live(const PreviewStatus& status, std::uint64_t now) noexcept;
 
 HRESULT open_control_store(IMMDevice* endpoint, IPropertyStore** store) noexcept;
 HRESULT open_control_store(IMMDeviceCollection* devices, IPropertyStore** store) noexcept;
+// A missing context returns null. Other errors identify the failed Windows call.
+Microsoft::WRL::ComPtr<IPropertyStore> open_control_store_for_read(IMMDevice* endpoint);
 HRESULT open_saved_store(IMMDevice* endpoint, DWORD access, IPropertyStore** store) noexcept;
 HRESULT open_saved_store(IMMDeviceCollection* devices, DWORD access, IPropertyStore** store) noexcept;
 std::optional<std::string> read_control_value(IPropertyStore& store, REFPROPERTYKEY key, std::size_t limit);

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <limits>
 #include <stdexcept>
 
@@ -125,13 +126,15 @@ bool status_is_live(const PreviewStatus& status, std::uint64_t now) noexcept {
 }
 
 namespace {
-HRESULT open_store(IMMDevice* endpoint, bool saved, DWORD access, IPropertyStore** store) noexcept {
-    if (!store) { return E_POINTER; } *store=nullptr;
+HRESULT activate_effects(IMMDevice* endpoint, IAudioSystemEffectsPropertyStore** effects) noexcept {
     if (!endpoint) { return E_POINTER; }
     PROPVARIANT context{}; context.vt=VT_CLSID; context.puuid=const_cast<GUID*>(&control_context); // Borrowed.
+    return endpoint->Activate(__uuidof(IAudioSystemEffectsPropertyStore),CLSCTX_ALL,&context,reinterpret_cast<void**>(effects));
+}
+HRESULT open_store(IMMDevice* endpoint, bool saved, DWORD access, IPropertyStore** store) noexcept {
+    if (!store) { return E_POINTER; } *store=nullptr;
     Microsoft::WRL::ComPtr<IAudioSystemEffectsPropertyStore> effects;
-    const auto result=endpoint->Activate(__uuidof(IAudioSystemEffectsPropertyStore),CLSCTX_ALL,&context,
-        reinterpret_cast<void**>(effects.GetAddressOf()));
+    const auto result=activate_effects(endpoint,effects.GetAddressOf());
     return FAILED(result) ? result : saved ? effects->OpenUserPropertyStore(access,store) : effects->OpenVolatilePropertyStore(access,store);
 }
 HRESULT open_store(IMMDeviceCollection* devices, bool saved, DWORD access, IPropertyStore** store) noexcept {
@@ -144,6 +147,18 @@ HRESULT open_store(IMMDeviceCollection* devices, bool saved, DWORD access, IProp
     return FAILED(result) ? result : open_store(endpoint.Get(),saved,access,store);
 }
 } // namespace
+Microsoft::WRL::ComPtr<IPropertyStore> open_control_store_for_read(IMMDevice* endpoint) {
+    const auto available=[](HRESULT result,const char* operation) {
+        if (result==E_NOTFOUND || result==E_NOINTERFACE) { return false; }
+        if (FAILED(result)) { throw std::runtime_error(std::format("{} (HRESULT 0x{:08X})",operation,static_cast<DWORD>(result))); }
+        return true;
+    };
+    Microsoft::WRL::ComPtr<IAudioSystemEffectsPropertyStore> effects;
+    if (!available(activate_effects(endpoint,effects.GetAddressOf()),"Cannot activate this device's Contour effects interface")) { return {}; }
+    Microsoft::WRL::ComPtr<IPropertyStore> store;
+    if (!available(effects->OpenVolatilePropertyStore(STGM_READ,&store),"Cannot open this device's volatile Contour settings for reading")) { return {}; }
+    return store;
+}
 HRESULT open_control_store(IMMDevice* endpoint, IPropertyStore** store) noexcept { return open_store(endpoint,false,STGM_READWRITE,store); }
 HRESULT open_control_store(IMMDeviceCollection* devices, IPropertyStore** store) noexcept { return open_store(devices,false,STGM_READWRITE,store); }
 HRESULT open_saved_store(IMMDevice* endpoint, DWORD access, IPropertyStore** store) noexcept { return open_store(endpoint,true,access,store); }

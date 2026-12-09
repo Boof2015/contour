@@ -25,12 +25,14 @@ private:
     void inspect();
     void close_process();
     void failed(const std::string& detail);
+    void finish_report(Json report);
     std::filesystem::path directory_;
     std::wstring endpoint_;
-    HANDLE process_=nullptr,output_=nullptr;
+    HANDLE process_=nullptr,output_=nullptr,error_output_=nullptr;
     bool inspecting_=false;
+    bool error_truncated_=false;
     ULONGLONG started_=0;
-    std::string text_,notice_;
+    std::string text_,error_text_,notice_;
     Json state_={{"state","idle"},{"busy",false},{"canInstall",false},{"canRemove",false}};
     std::map<std::wstring,Json,std::less<>> reports_;
 };

@@ -43,6 +43,7 @@ class Endpoint final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, IMMDev
 public:
     DWORD device_state=DEVICE_STATE_ACTIVE;
     HRESULT activation_result=S_OK;
+    HRESULT volatile_read_result=S_OK,volatile_write_result=S_OK;
     std::function<void()> before_activate;
     explicit Endpoint(IPropertyStore* store, IPropertyStore* saved=nullptr) : store_(store),saved_(saved) {}
     HRESULT STDMETHODCALLTYPE Activate(REFIID iid, DWORD, PROPVARIANT* context, void** result) override {
@@ -63,7 +64,10 @@ public:
         return saved_ ? saved_.CopyTo(store) : E_NOTFOUND;
     }
     HRESULT STDMETHODCALLTYPE OpenVolatilePropertyStore(DWORD access, IPropertyStore** store) override {
-        return access==STGM_READWRITE ? store_.CopyTo(store) : E_ACCESSDENIED;
+        if (!store) { return E_POINTER; } *store=nullptr;
+        if (access!=STGM_READ && access!=STGM_READWRITE) { return E_ACCESSDENIED; }
+        const auto result=access==STGM_READ ? volatile_read_result : volatile_write_result;
+        return FAILED(result) ? result : store_.CopyTo(store);
     }
     HRESULT STDMETHODCALLTYPE ResetUserPropertyStore() override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE ResetVolatilePropertyStore() override { return E_NOTIMPL; }

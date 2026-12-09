@@ -3,7 +3,47 @@
 
 using namespace contour::app;
 void require(bool ok,const char* reason) { if (!ok) { throw std::runtime_error(reason); } }
-int main() {
+void inspection_reports(const std::filesystem::path& fixture) {
+    DeviceSetup setup(fixture);
+    const auto inspect=[&](wchar_t scenario) {
+        std::wstring endpoint=L"{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}";
+        endpoint[endpoint.size()-2]=scenario;
+        setup.request(nullptr,endpoint,"Inspect");
+        const auto started=GetTickCount64();
+        while (!setup.poll()) {
+            require(GetTickCount64()-started<15000,"Fixture inspection stalled");
+            Sleep(5);
+        }
+        return setup.state();
+    };
+    auto report=inspect(L'1');
+    require(report.at("state")=="available" && report.at("canInstall")==true && report.at("inspectionDiagnostic")=="Native helper warning",
+        "Warning on stderr invalidated a successful inspection");
+    report=inspect(L'2');
+    require(report.at("state")=="blocked" && report.at("reason")=="inspection_failed" && report.at("detail")=="Cannot inspect this output." &&
+        report.at("inspectionDiagnostic")=="Native helper failed (0x80070005)","Lost the report or its native error");
+    for (const char* action : {"canInstall","canRemove","canUpdate","canRecoverUpdate"}) {
+        require(report.at(action)==false,"A nonzero inspection exit allowed setup changes");
+    }
+    report=inspect(L'3');
+    require(report.at("state")=="blocked" && report.at("detail")=="Device inspection returned no usable setup report (exit code 8)." &&
+        report.at("inspectionDiagnostic")=="Report generation failed","Malformed stdout hid the failure");
+    report=inspect(L'4');
+    require(report.at("state")=="blocked" && report.at("detail")=="Device inspection returned no usable setup report (exit code 9)." &&
+        report.at("inspectionDiagnostic")=="Script load failed","Empty stdout hid the failure");
+    report=inspect(L'5');
+    const auto diagnostic=report.at("inspectionDiagnostic").get<std::string>();
+    require(report.at("canInstall")==true && diagnostic.starts_with(std::string(4095,'d')) &&
+        diagnostic.ends_with("[Diagnostic output truncated]") && diagnostic.size()<4200,"Large stderr blocked or corrupted the inspection");
+    require(!report.dump().empty(),"Truncated stderr could not be sent to the editor");
+    report=inspect(L'6');
+    require(report.at("state")=="blocked" && report.at("detail")=="Device inspection returned an oversized report","Lost the stdout limit");
+    report=inspect(L'7');
+    require(report.at("state")=="blocked" && report.at("canInstall")==false,"Accepted a report for the wrong endpoint");
+    report=inspect(L'0');
+    require(report.at("canInstall")==true && !report.contains("inspectionDiagnostic"),"Retried inspection kept stale stderr");
+}
+int main(int argc,char** argv) {
     try {
         const std::wstring endpoint=L"{0.0.0.00000000}.{d673b998-8476-4faa-af56-e3eec4688246}";
         require(valid_setup_endpoint(endpoint),"Valid playback endpoint rejected");
@@ -28,6 +68,8 @@ int main() {
         report["busy"]=true;
         require(!setup_action_allowed(report,utf8(endpoint),"Install"),"Concurrent setup accepted");
         require(!setup_action_allowed(report,utf8(endpoint),"Update"),"Concurrent engine update accepted");
+        require(argc==2,"Expected the inspection fixture directory");
+        inspection_reports(argv[1]);
         std::cout<<"PASS setup boundary: playback identities, fixed actions, quoting, stale review, busy guard\n";
         return 0;
     } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
