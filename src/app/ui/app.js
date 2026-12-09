@@ -439,33 +439,126 @@ function nameDialog(op,title,initial){dialog(title,op==='save_as'?'The new profi
 
 // Imported PEQ uses the native strict importer. Its result becomes ordinary
 // layer/filter data through the same replace/undo/live-preview route as typing.
-let importTicket=0,importTimer;
-function openImport(mode){S.pop=null;S.modal={kind:'import',mode,text:'',name:'Imported EQ',all:L()?.all??true,mask:L()?.mask??0,result:null};renderOver();$('#impText')?.focus();}
-function importHtml(m){return `<div class="scrim"><div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="importTitle"><div class="dh"><h3 id="importTitle">${m.mode==='replace'?'Replace filters':'Import filters'}</h3><p>Paste REW or Equalizer APO parametric text, or choose a text file.</p></div><div class="imp"><div class="src" id="impSrc"><div class="gut" id="impGut"></div><textarea id="impText" aria-label="Filter text" spellcheck="false">${esc(m.text)}</textarea></div><div class="imp-side"><div class="imp-graph"><canvas id="impGraph"></canvas></div><div class="issues" id="impIss">Paste filters to preview them.</div><label><span class="lbl2">Layer name</span><input class="txt" id="impName" aria-label="Imported layer name" maxlength="120" value="${esc(m.name)}" ${m.mode==='replace'?'disabled':''}></label><div><span class="lbl2">Channels</span><button class="chf" id="impChBtn" ${m.mode==='replace'?'disabled':''}>${targetSummary(D(),m,true)}${I('chev')}</button></div><button class="lnk choose-file" id="chooseFile">Choose file</button><input id="impFile" type="file" accept=".txt,text/plain" hidden></div></div><div class="df"><span class="sum" id="impSum"></span><button data-mb="cancel">Cancel</button><button data-mb="go" class="go" id="impGo" disabled>Import</button></div></div></div>`;}
-function bindImport(){
-  $('#impText').oninput=e=>{S.modal.text=e.target.value;S.modal.result=null;$('#impGo').disabled=true;clearTimeout(importTimer);importTimer=setTimeout(updateImport,180);};
-  $('#impName').oninput=e=>S.modal.name=e.target.value;
-  const file=async f=>{if(!f)return;const m=S.modal;if(f.size>1024*1024){toast('The filter file must be smaller than 1 MB');return;}const text=await f.text();if(S.modal!==m)return;m.text=text;$('#impText').value=text;updateImport();};
-  $('#chooseFile').onclick=()=>$('#impFile').click();
-  $('#impFile').onchange=e=>file(e.target.files[0]);
-  $('#impSrc').ondragover=e=>e.preventDefault();$('#impSrc').ondrop=e=>{e.preventDefault();file(e.dataTransfer.files[0]);};
-  if(S.modal.result)showImport();else if(S.modal.text)updateImport();
+async function openImport(mode,file){
+  let target=null;
+  if(mode==='replace'){
+    const pane=$('#layerEditor');
+    if(!pane||!L())return;
+    document.activeElement?.blur();endGesture();
+    if(pendingEdit||editFlight){
+      try{await flush();}catch{return;}
+      if(pane!==$('#layerEditor')||S.modal)return;
+    }
+    target={device:APP.device,profile:P().id,index:S.sel,revision:P().revision,generation};
+  }
+  S.pop=null;
+  S.modal={kind:'import',mode,target,text:'',name:target?L().name:'Imported EQ',all:L()?.all??true,mask:L()?.mask??0,result:null,ticket:0};
+  renderOver();$('#impText').focus();
+  if(file)updateImport(file);
 }
-async function updateImport(){
-  const m=S.modal;if(m?.kind!=='import')return;const ticket=++importTicket;
-  if(!m.text.trim()){m.result=null;$('#impGo').disabled=true;return;}
-  try{const r=await rpc('import',{text:m.text});if(S.modal!==m||ticket!==importTicket)return;m.result=r;showImport();}catch(e){if(S.modal===m){$('#impIss').textContent=e.message;$('#impGo').disabled=true;}}
+function importHtml(m){
+  const replace=m.mode==='replace',title=replace?'Replace filters':'Import filters';
+  return `<div class="scrim"><div class="dlg wide" role="dialog" aria-modal="true" aria-labelledby="importTitle">
+    <div class="dh"><h3 id="importTitle">${title}</h3><p>Paste REW or Equalizer APO parametric text, or choose a text file.</p></div>
+    <div class="imp">
+      <div class="src" id="impSrc"><div class="gut" id="impGut"></div><textarea id="impText" aria-label="Filter text" spellcheck="false">${esc(m.text)}</textarea></div>
+      <div class="imp-side">
+        <div class="imp-graph"><canvas id="impGraph"></canvas></div><div class="issues" id="impIss">Paste filters to preview them.</div>
+        <label><span class="lbl2">Layer name</span><input class="txt" id="impName" aria-label="Imported layer name" maxlength="120" value="${esc(m.name)}" ${replace?'disabled':''}></label>
+        <div><span class="lbl2">Channels</span><button class="chf" id="impChBtn" ${replace?'disabled':''}>${targetSummary(D(),m,true)}${I('chev')}</button></div>
+        <button class="lnk choose-file" id="chooseFile">Choose file</button><input id="impFile" type="file" accept=".txt,text/plain" hidden>
+      </div>
+    </div>
+    <div class="df"><span class="sum" id="impSum"></span><button data-mb="cancel">Cancel</button><button data-mb="go" class="go" id="impGo" disabled>${replace?'Replace filters':'Import'}</button></div>
+  </div></div>`;
+}
+function filterFile(files,requireTxt){
+  if(files.length!==1){toast('Choose one filter file at a time.');return;}
+  const file=files[0];
+  if(requireTxt&&!/\.txt$/i.test(file.name)){toast('Drop a .txt filter file.');return;}
+  if(file.size>1024*1024){toast('The filter file must be 1 MiB or smaller.');return;}
+  return file;
+}
+function filterDropArea(e){
+  if(S.modal)return S.modal.kind==='import'?e.target.closest('#impSrc'):null;
+  return e.target.closest('#layerEditor');
+}
+document.addEventListener('dragover',e=>{
+  if(!e.dataTransfer.types.includes('Files'))return;
+  e.preventDefault();
+  const area=filterDropArea(e);
+  e.dataTransfer.dropEffect=area?'copy':'none';
+  if(area?.id==='layerEditor')area.classList.add('file-hover');
+});
+document.addEventListener('dragleave',e=>{
+  const pane=e.target.closest('#layerEditor.file-hover');
+  if(pane&&!pane.contains(e.relatedTarget))pane.classList.remove('file-hover');
+});
+document.addEventListener('drop',e=>{
+  if(!e.dataTransfer.types.includes('Files'))return;
+  e.preventDefault();
+  const area=filterDropArea(e);
+  if(!area)return;
+  area.classList.remove('file-hover');
+  const editor=area.id==='layerEditor',file=filterFile(e.dataTransfer.files,editor);
+  if(!file)return;
+  if(editor)openImport('replace',file);else updateImport(file);
+});
+function bindImport(){
+  $('#impText').oninput=e=>{S.modal.text=e.target.value;updateImport();};
+  $('#impName').oninput=e=>S.modal.name=e.target.value;
+  $('#chooseFile').onclick=()=>$('#impFile').click();
+  $('#impFile').onchange=e=>{
+    const input=e.target,file=input.files.length&&filterFile(input.files,false);
+    input.value='';
+    if(file)updateImport(file);
+  };
+}
+function currentImport(m,ticket){
+  if(S.modal!==m||ticket!==m.ticket)return false;
+  const target=m.target;
+  if(!target)return true;
+  if(S.view==='editor'&&L()&&APP.device===target.device&&P().id===target.profile&&S.sel===target.index&&
+      generation===target.generation&&P().revision===target.revision&&!editorGate())return true;
+  modalAct('cancel');toast('The open layer changed. Reopen the import to try again.');
+  return false;
+}
+async function updateImport(file){
+  const m=S.modal,ticket=++m.ticket;
+  m.result=null;m.message=file?'Reading filter file…':'Checking filters…';showImport();
+  try{
+    if(file){
+      const text=await file.text();
+      if(!currentImport(m,ticket))return;
+      m.text=text;$('#impText').value=text;
+    }else{
+      await new Promise(resolve=>setTimeout(resolve,180));
+      if(!currentImport(m,ticket))return;
+    }
+    if(!m.text.trim()){
+      m.message=file?'This file contains no filter text.':'Paste filters to preview them.';
+      showImport();return;
+    }
+    const result=await rpc('import',{text:m.text});
+    if(!currentImport(m,ticket))return;
+    m.result=result;
+  }catch(error){
+    if(!currentImport(m,ticket))return;
+    m.message=error.message||'Could not read the filter file.';
+  }
+  showImport();
 }
 function showImport(){
-  const r=S.modal?.result;if(!r)return;$('#impGo').disabled=!r.valid;
-  $('#impIss').innerHTML=r.issues.map(i=>`<div>${i.error?'Error':'Note'} · line ${i.line}: ${esc(i.message)}</div>`).join('')||(r.valid?'Ready to import.':'No supported filters found.');
-  $('#impSum').textContent=r.valid?`${r.layer.filters.length} filters · ${show('gain',r.layer.gain).join(' ')} gain`:'';
+  const m=S.modal,r=m.result;$('#impGo').disabled=!r?.valid;
+  if(r)$('#impIss').innerHTML=r.issues.map(i=>`<div>${i.error?'Error':'Note'} · line ${i.line}: ${esc(i.message)}</div>`).join('')||(r.valid?'Ready to import.':'No supported filters found.');
+  else $('#impIss').textContent=m.message||'Paste filters to preview them.';
+  $('#impSum').textContent=r?.valid?`${r.layer.filters.length} filters · ${show('gain',r.layer.gain).join(' ')} gain`:'';
   const cv=$('#impGraph'),box=cv.parentElement.getBoundingClientRect();cv.width=box.width*devicePixelRatio;cv.height=box.height*devicePixelRatio;cv.style.width='100%';cv.style.height='100%';
   const ctx=cv.getContext('2d');ctx.scale(devicePixelRatio,devicePixelRatio);ctx.clearRect(0,0,box.width,box.height);
-  if(r.valid){const g=grid(200),response=resp(r.layer.filters,g);ctx.strokeStyle=getComputedStyle(cv).getPropertyValue('--g-curve');ctx.lineWidth=1.5;ctx.stroke(new Path2D(pathOf(response,g,box.width,box.height,12)));}
+  if(r?.valid){const g=grid(200),response=resp(r.layer.filters,g);ctx.strokeStyle=getComputedStyle(cv).getPropertyValue('--g-curve');ctx.lineWidth=1.5;ctx.stroke(new Path2D(pathOf(response,g,box.width,box.height,12)));}
 }
 function commitImport(){
-  const m=S.modal;if(!m?.result?.valid)return;const layer=clone(m.result.layer);
+  const m=S.modal;if(!m?.result?.valid||!currentImport(m,m.ticket))return;const layer=clone(m.result.layer);
   if(m.mode==='replace'){layer.name=L().name;layer.all=L().all;layer.mask=L().mask;layer.on=L().on;}else{if(LAYERS().length>=MAXL){toast('This profile already has 32 layers');return;}layer.name=m.name.trim()||'Imported EQ';layer.all=m.all;layer.mask=m.mask;}
   S.modal=null;S.pop=null;edit(()=>{if(m.mode==='replace')LAYERS()[S.sel]=layer;else{LAYERS().push(layer);S.sel=LAYERS().length-1;}S.band=0;});
 }

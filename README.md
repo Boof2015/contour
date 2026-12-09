@@ -36,6 +36,8 @@ Eight filter types are supported: peak, low shelf, high shelf, low pass, high pa
 
 REW and Equalizer APO parametric filter text can be imported from a file or pasted into the editor. Layers can also be exported as filter text. Import supports parametric filters rather than complete Equalizer APO configurations; routing commands, convolution, and unsupported filter definitions aren't imported.
 
+Drop a filter `.txt` file onto the open layer’s graph or filter list to preview a replacement for its filters and gain. Choose **Replace filters** to apply it, or use **Import filters** in the sidebar to create a new layer.
+
 Contour applies EQ. Measurements and correction filter generation are handled separately in tools such as REW.
 
 ## Profiles

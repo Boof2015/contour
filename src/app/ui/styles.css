@@ -130,6 +130,7 @@ ul { margin: 0; padding: 0; list-style: none; }
 
 /* ---------- Main ---------- */
 .main { min-width: 0; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; padding: 10px 16px 16px; }
+#layerEditor.file-hover { outline: 2px dashed var(--text-2); outline-offset: -4px; }
 .lh { display: flex; align-items: center; gap: 10px; height: 40px; }
 .lh .ln { font-size: 17px; font-weight: 700; letter-spacing: -.015em; margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* Channels: a labeled field like Gain, opening the picker */

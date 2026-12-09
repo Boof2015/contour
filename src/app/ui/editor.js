@@ -167,7 +167,7 @@ function editorView() {
 function layerEditorView() {
   const l = L(), d = D();
   return l ? `
-      <main class="main">
+      <main class="main" id="layerEditor">
         <div class="lh"><input class="ln-in" id="lnIn" data-layer-name="${S.sel}" value="${esc(l.name)}" spellcheck="false" aria-label="Layer name" maxlength="120">
           <button class="chf${S.pop === 'channels' ? ' open' : ''}" id="chBtn" title="Which channels this layer processes"><span class="k">Channels</span><span class="v">${targetSummary(d, l)}</span>${I('chev')}</button>
           <div class="gainbox">${field('lgain', 0, null)}</div>
