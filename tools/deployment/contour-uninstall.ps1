@@ -18,6 +18,9 @@ function Remove-ProductPackageFiles($Store,$Package) {
     foreach ($key in @(Get-ContourClassKeys)) {
         if ($Store.Exists($key)) { throw 'Contour registration still exists. Its engine files were kept.' }
     }
+    # An older remover could already have committed Removed, or died while
+    # deleting journal files. Recheck the registry without needing those files.
+    Remove-ResidualContexts $Store $Package.Path ${function:Assert-NoUnmanagedContextOwner} {}
     # Resolve and verify the exact protected GUID directory before recursive
     # deletion. Reject links anywhere in the tree, including on retry.
     $expected=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) ('ContourLab-'+([guid]::Parse($current.Id)).ToString('D'))
@@ -51,6 +54,7 @@ try {
     $root=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
     $store=[Contour.Deployment.RegistryStore]::new($root,($Action -eq 'Remove'))
     $packages=@(Get-SetupPackages -IncludeRemoved)
+    $recoveryDir=Get-ContextRecoveryDirectory
     if ($packages.Count -gt 1) { throw 'Conflicting Contour installations require recovery before uninstalling.' }
     if (-not $packages.Count) {
         foreach ($key in @(Get-ContourClassKeys)) {
@@ -67,8 +71,18 @@ try {
             $owner=if ($package.State.Schema -eq 4) { $package.State.Original } else { $package.State }
             if ($owner.Schema -eq 3) { $owner.Contexts | ForEach-Object Name } else { $owner.Name }
         })
-        @{ready=$true;hasEngine=($packages.Count -gt 0);devices=$names;keepsProfiles=$true;preservesAudioCompatibility=$true} | ConvertTo-Json -Compress
+        $managed=@(foreach ($package in $packages) {
+            $owner=if ($package.State.Schema -eq 4) { $package.State.Original } else { $package.State }
+            if ($owner.Schema -eq 3) { $owner.Contexts | ForEach-Object EndpointId } else { $owner.EndpointId }
+        })
+        $directory=if ($packages.Count) { $packages[0].Path } else { $recoveryDir }
+        $names+=@(Get-ResidualContextRepairs $store $directory ${function:Assert-NoUnmanagedContextOwner} $managed | ForEach-Object EndpointId)
+        @{ready=$true;hasEngine=($packages.Count -gt 0 -or $names.Count -gt 0);devices=$names;keepsProfiles=$true;preservesAudioCompatibility=$true} | ConvertTo-Json -Compress
     } else {
+        if (-not $packages.Count -and @(Get-RenderContextEndpoints $store).Count) {
+            $recoveryDir=Get-ContextRecoveryDirectory -Create
+            Remove-ResidualContexts $store $recoveryDir ${function:Assert-NoUnmanagedContextOwner} {}
+        }
         foreach ($package in $packages) {
             if ($package.State.Schema -eq 3) {
                 $catalog=Read-DeploymentState (Join-Path $package.Path 'endpoints.json')
@@ -84,9 +98,18 @@ try {
             }
             if ($package.State.Schema -ne 4 -or $package.State.State -ne 'Removed') {
                 $capture={ if ((Get-Service Audiosrv).Status -eq 'Running') { Capture-SetupServices } }
-                Invoke-ProductRemoval $store $package.Path -CaptureServices $capture -StopAudio ${function:Stop-SetupAudio} -StartAudio ${function:Start-SetupAudio}
+                Invoke-ProductRemoval $store $package.Path -CaptureServices $capture -StopAudio ${function:Stop-SetupAudio} -StartAudio ${function:Start-SetupAudio} -VerifyOrphanOwner ${function:Assert-NoUnmanagedContextOwner}
             }
             Remove-ProductPackageFiles $store $package
+        }
+        if (@(Get-RenderContextEndpoints $store).Count) { throw 'Device contexts remain. Retry Contour removal.' }
+        if (Test-Path -LiteralPath $recoveryDir) {
+            foreach ($file in Get-ChildItem -LiteralPath $recoveryDir -File -Force) {
+                if ($file.Name -match '^(Install|Remove)-\{[0-9a-f-]{36}\}\.json(?:\.next-[0-9a-f]{32})?\z') {
+                    [IO.File]::Delete($file.FullName)
+                }
+            }
+            if (-not @(Get-ChildItem -LiteralPath $recoveryDir -Force).Count) { [IO.Directory]::Delete($recoveryDir,$false) }
         }
         # Clean matching startup entries in loaded user profiles. Never load or
         # rewrite an offline user's hive, or remove a different Contour copy.

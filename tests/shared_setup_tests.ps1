@@ -47,6 +47,7 @@ public static class ContourSharedSetupCrash {
     }
     elseif ($Mode -eq 'Convert') { ConvertTo-SharedSetup $store $f.Package 'USB\A\1' $checkpoint }
     elseif ($Mode -eq 'Policy') { Enable-UnsignedAudio $store (Join-Path $f.Package 'policy-crash.json') $checkpoint }
+    elseif ($Mode -eq 'Repair') { Invoke-SharedDeviceSetup $store $f.Package Install $f.B 'Fixture B' 'USB\B\2' @callbacks -Checkpoint $checkpoint -RecoveryDirectory $f.Package }
     else { Invoke-SharedDeviceSetup $store $f.Package Install $f.B 'Fixture B' 'USB\B\2' @callbacks -Checkpoint $checkpoint }
     throw 'Crash checkpoint was not reached.'
 }
@@ -187,6 +188,31 @@ public static class ContourJournalReader {
         Assert ($f.Store.Read((Get-ControlContextKeys $f.B)[2],$script:ControlContextId+',4').Data -eq 'DDEEFF') 'Reinstallation lost saved EQ.'
         Unchanged $f
         ++$passed;Write-Output "PASS remove $remove first, remove last device, and reinstall with independent saved EQ"
+    }
+    foreach ($point in @('context-backed-up','context-value-removed','context-cleaned','context-journaled','audio-stopped','verified','committed')) {
+        $f=New-Fixture;$callbacks=Callbacks $f.Store $f.Package
+        ConvertTo-SharedSetup $f.Store $f.Package 'USB\A\1'
+        $keys=@(Get-ControlContextKeys $f.B)
+        $f.Store.Create($keys[0]);$f.Store.Create($keys[2]);$f.Store.Create($keys[3])
+        $f.Store.Write($keys[2],$script:ControlContextId+',4',3,'1110000003000000414243')
+        $f.Store.Write($keys[3],$script:ControlContextId+',5',3,'ABCD')
+        $acl=$f.Store.Security((Get-EndpointPath $f.B)+'\FxProperties')
+        Crash $f Repair $point
+        $backup=Read-ContextBackup $f.Package $f.B Install
+        Assert ((Get-RecoveredProfile $backup).Data -ceq '1110000003000000414243') 'Interrupted repair lost its EQ backup.'
+        $readDevice={
+            Assert ([IO.File]::ReadAllText((Join-Path $f.Package 'audio.txt')) -eq 'running') 'Live inspection ran before service recovery.'
+            [pscustomobject]@{Name='Fixture B';AdapterId='USB\B\2'}
+        }
+        Invoke-SharedDeviceSetup $f.Store $f.Package Install $f.B '' '' @callbacks -RecoveryDirectory $f.Package -ReadDevice $readDevice
+        Assert ($f.Store.Read($keys[2],$script:ControlContextId+',4').Data -ceq '1110000003000000414243') 'Retry lost recovered EQ.'
+        Assert ($null -eq $f.Store.Read($keys[3],$script:ControlContextId+',5')) 'A stale engine identity survived repair.'
+        Assert ($null -eq (Read-ContextBackup $f.Package $f.B Install)) 'Committed repair still has a pending backup.'
+        Assert ($f.Store.Security((Get-EndpointPath $f.B)+'\FxProperties') -ceq $acl) 'Repair changed endpoint permissions.'
+        Assert ((Read-DeploymentState (Join-Path $f.Package 'endpoints.json')).Bindings.Count -eq 2) 'Retry lost an attachment.'
+        Assert ([IO.File]::ReadAllText((Join-Path $f.Package 'audio.txt')) -eq 'running') 'Retry left audio stopped.'
+        Unchanged $f
+        ++$passed;Write-Output "PASS Install resumes orphan repair at $point with saved EQ and a second active output"
     }
     foreach ($point in @('context-recorded','context-journaled','context-provisioned','written-0','committed')) {
         $f=New-Fixture;$callbacks=Callbacks $f.Store $f.Package

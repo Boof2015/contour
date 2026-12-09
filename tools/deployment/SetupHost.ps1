@@ -173,7 +173,21 @@ function Test-InstalledSetup([string]$SelectedEndpoint) {
     $report=$result | ConvertFrom-Json
     return ($report.verified -is [bool] -and $report.verified)
 }
-function Set-SharedInspection($Store,$Package,$Report) {
+function Set-ContextRepairReport($Report) {
+    $Report.reason='context_repair'
+    $Report.detail='Install will recover this device''s previous Contour settings and keep its saved EQ.'
+}
+function Get-SetupContextRepair($Store,[string]$EndpointId,[string]$Directory,[switch]$NoPackage) {
+    $repair=Get-ContextRepair $Store $EndpointId $Directory Install
+    if ($null -ne $repair) {
+        Assert-NoUnmanagedContextOwner $EndpointId
+        if ($NoPackage) {
+            Assert-ProductRemovalReferences $Store @() (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'ContourLab-unowned')
+        }
+    }
+    return $repair
+}
+function Set-SharedInspection($Store,$Package,$Report,[string]$RecoveryDirectory) {
     $record=$Package.State;$catalog=Read-DeploymentState (Join-Path $Package.Path 'endpoints.json')
     Assert-SharedCatalog $catalog $record -AllowRuntimeUpdate
     $Report.package=$Package.Path
@@ -184,6 +198,10 @@ function Set-SharedInspection($Store,$Package,$Report) {
     if ($null -ne $catalog.Operation -and $catalog.Operation.EndpointId -ieq $EndpointId) {
         $Report.state='recovery';$Report.installation='incomplete';$Report.canRemove=$true
         $Report.detail='An interrupted device operation needs recovery. Uninstall Contour from the affected device before continuing.'
+        $backup=Read-ContextBackup $RecoveryDirectory $EndpointId Install
+        if ($catalog.Operation.Action -eq 'Attach' -and $null -ne $backup -and $backup.State -eq 'Clean' -and $backup.OwnerId -ieq $record.Id) {
+            $Report.canInstall=$true;Set-ContextRepairReport $Report
+        }
         return
     }
     $binding=Get-Binding $catalog $EndpointId
@@ -199,16 +217,25 @@ function Set-SharedInspection($Store,$Package,$Report) {
     } elseif ($null -ne $context -and $context.ContextState -eq 'Provisioning') {
         $Report.state='recovery';$Report.installation='incomplete';$Report.canRemove=$true
         $Report.detail='Installation was interrupted. Uninstall it from this device before trying again.'
+        $backup=Read-ContextBackup $RecoveryDirectory $EndpointId Install
+        if ($null -ne $backup -and $backup.State -eq 'Clean' -and $backup.OwnerId -ieq $record.Id) {
+            $Report.canInstall=$true;Set-ContextRepairReport $Report
+        }
     } else {
         [void](Read-PackageInfo)
         Assert-SharedRegistration $Store $Package.Path (Get-Registration $catalog $record.Id)
+        $repair=$null
+        if ($null -eq $context -or $context.ContextState -eq 'Absent') {
+            Assert-SharedContextJournalAvailable $Package.Path $EndpointId
+            $repair=Get-SetupContextRepair $Store $EndpointId $RecoveryDirectory
+        }
         $placement=Get-AvailableEffectPlacement $Store $EndpointId
         Assert-EndpointAssignments $Store $catalog $EndpointId $null $placement
         [void](New-AudioPolicyJournal $Store)
         if ($null -ne $context -and $context.ContextState -eq 'Ready') { [void](Get-EndpointSettings $Store $EndpointId) }
-        else { [void](New-ControlContextPlan $Store $EndpointId) }
         $Report.canInstall=$true
         if ($null -ne $placement) { $Report.detail='Ready to install. Existing device effects will be kept.' }
+        if ($null -ne $repair) { Set-ContextRepairReport $Report }
     }
     if ($null -ne $catalog.Operation) {
         # Another endpoint owns the interrupted transaction. Keep this row's
@@ -228,12 +255,23 @@ function New-SetupPlan($Store) {
     if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -cne $hash) { throw 'The APO changed during inspection. Check again after the build finishes.' }
     [void](New-AudioPolicyJournal $Store)
     $plan=New-ContourPlan $Store $info $dll $hash ([guid]::NewGuid().ToString('D'))
-    [void](New-ControlContextPlan $Store $EndpointId)
     return $plan
 }
-function New-SetupPackage($Plan) {
-    $path=$Plan.Package
-    if (Test-Path -LiteralPath $path) { throw 'The setup package already exists.' }
+function Prepare-FreshSetup($Store,[string]$EndpointId,[string]$RecoveryDirectory,[scriptblock]$Checkpoint={param($Point)}) {
+    $repair=Get-SetupContextRepair $Store $EndpointId $RecoveryDirectory -NoPackage
+    $plan=New-SetupPlan $Store
+    if (-not $Store.CanWrite(((Get-EndpointPath $EndpointId)+'\FxProperties'))) { throw 'This output does not grant effect setup access. Its permissions were not changed.' }
+    if ($null -ne $repair) {
+        $directory=Get-ContextRecoveryDirectory -Create
+        Invoke-ContextRepair $Store $repair $directory $Checkpoint
+        # The attachment guards cover all FxProperties. Capture them again now
+        # that the orphan is gone, before staging or touching global registration.
+        $plan=New-SetupPlan $Store
+        $repair.OwnerId=$plan.Id;Save-ContourJournal $repair (Get-ContextBackupPath $directory $EndpointId Install)
+    }
+    [pscustomobject]@{Plan=$plan;Repair=$repair}
+}
+function New-ProtectedSetupDirectory([string]$Path) {
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     foreach ($spec in @(@('S-1-5-18','FullControl'),@('S-1-5-32-544','FullControl'),@('S-1-5-32-545','ReadAndExecute'))) {
@@ -242,6 +280,53 @@ function New-SetupPackage($Plan) {
     }
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     [void][IO.Directory]::CreateDirectory($path,$acl)
+}
+function Get-ContextRecoveryDirectory([switch]$Create) {
+    $base=[Environment]::GetFolderPath('ProgramFiles')
+    Assert-NoLink $base
+    $path=Join-Path $base 'ContourContextRecovery'
+    if ($Create -and -not (Test-Path -LiteralPath $path)) { New-ProtectedSetupDirectory $path }
+    if (Test-Path -LiteralPath $path) {
+        Assert-NoLink $path;Assert-ProtectedSetup $path;Assert-PackageTree $path
+    }
+    return $path
+}
+function Assert-NoUnmanagedContextOwner([string]$EndpointId) {
+    # A package that lost its authority file, or was provisioned by the lab
+    # tools, can still own a context. Never promote that data to an orphan.
+    foreach ($dir in Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('ProgramFiles')) -Directory -Filter 'ContourLab-*') {
+        if (Test-Path -LiteralPath (Join-Path $dir.FullName 'device-setup.json')) { continue }
+        Assert-NoLink $dir.FullName;Assert-ProtectedSetup $dir.FullName;Assert-PackageTree $dir.FullName
+        foreach ($name in @('context-journal.json',([IO.Path]::GetFileName((Get-SharedContextPath $dir.FullName $EndpointId))))) {
+            $path=Join-Path $dir.FullName $name
+            if (Test-Path -LiteralPath $path) {
+                $journal=Read-SetupJson $path;Assert-ControlContextPlan $journal.Plan
+                if ($journal.Plan.EndpointId -ieq $EndpointId -and $journal.State -ne 'Restored') {
+                    Throw-ContextConflict ('A protected context journal still claims this device: '+$path)
+                }
+            }
+        }
+        $path=Join-Path $dir.FullName 'journal.json'
+        if (Test-Path -LiteralPath $path) {
+            $journal=Read-SetupJson $path;Assert-ContourPlan $journal.Plan
+            if ($journal.Plan.Endpoint.Id -ieq $EndpointId -and $journal.State -notin @('Prepared','RestoredPendingGraphRebuild')) {
+                Throw-ContextConflict ('A protected attachment journal still claims this device: '+$path)
+            }
+        }
+        $path=Join-Path $dir.FullName 'endpoints.json'
+        if (Test-Path -LiteralPath $path) {
+            $catalog=Read-DeploymentState $path
+            Assert-NoDeploymentHandoff $catalog
+            if ($null -ne (Get-Binding $catalog $EndpointId) -or $null -ne $catalog.Operation) {
+                Throw-ContextConflict ('A protected endpoint catalog still owns a device operation: '+$path)
+            }
+        }
+    }
+}
+function New-SetupPackage($Plan) {
+    $path=$Plan.Package
+    if (Test-Path -LiteralPath $path) { throw 'The setup package already exists.' }
+    New-ProtectedSetupDirectory $path
     $source=Split-Path $PSScriptRoot -Parent
     foreach ($name in @('contour-apo.dll','contour-deploy-info.exe','contour-apo-host.exe','contour-endpoint-check.exe')) {
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $path $name)

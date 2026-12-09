@@ -97,8 +97,17 @@ function ConvertTo-SharedSetup($Store,[string]$Package,[string]$AdapterId,[scrip
         $null=& $Checkpoint 'shared-committed'
     } finally { $lease.Dispose() }
 }
+function Assert-SharedContextJournalAvailable([string]$Package,[string]$EndpointId) {
+    $path=Get-SharedContextPath $Package $EndpointId
+    if (Test-Path -LiteralPath $path) {
+        $old=Read-SetupJson $path;Assert-ControlContextPlan $old.Plan
+        if ($old.Plan.EndpointId -ine $EndpointId -or $old.State -ne 'Restored') {
+            Throw-ContextConflict ('A previous device context still has a recovery journal: '+$path)
+        }
+    }
+}
 function Prepare-SharedContext($Store,$Record,[string]$Package,[string]$EndpointId,[string]$Name,[string]$AdapterId,
-    [scriptblock]$Checkpoint={param($Point)}) {
+    [scriptblock]$Checkpoint={param($Point)},$RecoveredProfile=$null) {
     $entry=Get-SharedContext $Record $EndpointId
     if ($null -ne $entry -and $entry.ContextState -eq 'Ready') {
         if ($entry.AdapterId -ine $AdapterId) { throw 'The device identity changed. Inspect it again.' }
@@ -106,6 +115,7 @@ function Prepare-SharedContext($Store,$Record,[string]$Package,[string]$Endpoint
         return
     }
     if ($null -ne $entry -and $entry.ContextState -eq 'Provisioning') { throw 'Recover the interrupted device installation first.' }
+    Assert-SharedContextJournalAvailable $Package $EndpointId
     $context=New-ControlContextJournal (New-ControlContextPlan $Store $EndpointId)
     if ($null -eq $entry) {
         $entry=[pscustomobject]@{EndpointId=$EndpointId;AdapterId=$AdapterId;Name=$Name;ContextState='Provisioning'}
@@ -114,14 +124,9 @@ function Prepare-SharedContext($Store,$Record,[string]$Package,[string]$Endpoint
     Save-SharedSetup $Record $Package
     $null=& $Checkpoint 'context-recorded'
     $path=Get-SharedContextPath $Package $EndpointId
-    if (Test-Path -LiteralPath $path) {
-        $old=Read-SetupJson $path
-        Assert-ControlContextPlan $old.Plan
-        if ($old.Plan.EndpointId -ine $EndpointId -or $old.State -ne 'Restored') { throw 'Previous context recovery is unfinished.' }
-    }
     Save-ContourJournal $context $path
     $null=& $Checkpoint 'context-journaled'
-    Invoke-ControlContextApply $Store $context $path -AllowRestorePrivilege
+    Invoke-ControlContextApply $Store $context $path -AllowRestorePrivilege -RecoveredProfile $RecoveredProfile
     $null=& $Checkpoint 'context-provisioned'
     $entry.ContextState='Ready';Save-SharedSetup $Record $Package
 }
@@ -147,13 +152,17 @@ function Invoke-SharedDeviceSetup($Store,[string]$Package,[ValidateSet('Install'
     [string]$EndpointId,[string]$Name,[string]$AdapterId,
     [Parameter(Mandatory=$true)][scriptblock]$VerifyRegistration,[Parameter(Mandatory=$true)][scriptblock]$VerifyApplied,
     [Parameter(Mandatory=$true)][scriptblock]$CaptureServices,[Parameter(Mandatory=$true)][scriptblock]$StopAudio,
-    [Parameter(Mandatory=$true)][scriptblock]$StartAudio,[scriptblock]$Checkpoint={param($Point)}) {
+    [Parameter(Mandatory=$true)][scriptblock]$StartAudio,[scriptblock]$Checkpoint={param($Point)},
+    [string]$RecoveryDirectory,[scriptblock]$VerifyOrphanOwner={param($Endpoint)},[scriptblock]$ReadDevice=$null) {
     $path=Join-Path $Package 'endpoints.json';$lease=Lock-DeploymentState $path
     try {
         $record=Read-SharedSetup $Package;$catalog=Read-DeploymentState $path
         Assert-SharedCatalog $catalog $record
+        $backup=if ($RecoveryDirectory) { Read-ContextBackup $RecoveryDirectory $EndpointId Install }
+        $resume=$Action -eq 'Install' -and $null -ne $backup -and $backup.State -eq 'Clean' -and $backup.OwnerId -ieq $record.Id
         if ($null -ne $catalog.Operation) {
-            if ($Action -ne 'Remove' -or $catalog.Operation.EndpointId -ine $EndpointId) { throw 'Finish the interrupted device operation first.' }
+            if ($catalog.Operation.EndpointId -ine $EndpointId -or
+                ($Action -ne 'Remove' -and -not ($resume -and $catalog.Operation.Action -eq 'Attach'))) { throw 'Finish the interrupted device operation first.' }
             if (-not (Restore-EndpointTransition $Store $catalog $path $StopAudio $StartAudio $VerifyRegistration $VerifyApplied)) {
                 throw 'Device recovery needs attention.'
             }
@@ -161,14 +170,43 @@ function Invoke-SharedDeviceSetup($Store,[string]$Package,[ValidateSet('Install'
         }
         $binding=Get-Binding $catalog $EndpointId
         if ($Action -eq 'Install') {
+            # Live inspection activates an audio client. A pending attachment
+            # must restore its original services before querying the device.
+            if ($null -ne $ReadDevice) {
+                $device=& $ReadDevice $EndpointId
+                $Name=$device.Name;$AdapterId=$device.AdapterId
+            }
+            if ($resume -and $null -ne $binding -and $binding.AdapterId -ieq $AdapterId) {
+                Confirm-EndpointCheck $VerifyRegistration $catalog $binding $EndpointId
+                Assert-EndpointAssignments $Store $catalog $EndpointId $binding
+                [void](Get-EndpointSettings $Store $EndpointId)
+                [IO.File]::Delete((Get-ContextBackupPath $RecoveryDirectory $EndpointId Install))
+                return
+            }
             if ($null -ne $binding) { throw 'Contour is already installed on this device.' }
+            if ($resume) { Recover-SharedContext $Store $record $Package $EndpointId }
+            $context=Get-SharedContext $record $EndpointId
+            $repair=$null
+            if ($RecoveryDirectory -and ($null -eq $context -or $context.ContextState -eq 'Absent')) {
+                $repair=Get-ContextRepair $Store $EndpointId $RecoveryDirectory Install
+                if ($null -ne $repair) {
+                    Assert-SharedContextJournalAvailable $Package $EndpointId
+                    $null=& $VerifyOrphanOwner $EndpointId
+                    Confirm-EndpointCheck $VerifyRegistration $catalog ([pscustomobject]@{RegistrationId=$record.Id;AdapterId=$AdapterId;EndpointId=$EndpointId}) $EndpointId
+                }
+            }
             $placement=Get-AvailableEffectPlacement $Store $EndpointId
             Assert-EndpointAssignments $Store $catalog $EndpointId $null $placement
-            Prepare-SharedContext $Store $record $Package $EndpointId $Name $AdapterId $Checkpoint
+            if ($null -ne $repair) {
+                Invoke-ContextRepair $Store $repair $RecoveryDirectory $Checkpoint
+                $repair.OwnerId=$record.Id;Save-ContourJournal $repair (Get-ContextBackupPath $RecoveryDirectory $EndpointId Install)
+            }
+            Prepare-SharedContext $Store $record $Package $EndpointId $Name $AdapterId $Checkpoint (Get-RecoveredProfile $repair)
             Enable-UnsignedAudio $Store (Join-Path $Package 'audio-policy.json') $Checkpoint
             Invoke-EndpointTransitionCore $Store $path Attach $EndpointId $AdapterId $record.Id `
                 -VerifyRegistration $VerifyRegistration -VerifyApplied $VerifyApplied -CaptureServices $CaptureServices `
                 -StopAudio $StopAudio -StartAudio $StartAudio -Checkpoint $Checkpoint
+            if ($null -ne $backup -or $null -ne $repair) { [IO.File]::Delete((Get-ContextBackupPath $RecoveryDirectory $EndpointId Install)) }
         } else {
             if ($null -ne $binding) {
                 Invoke-EndpointTransitionCore $Store $path Detach $EndpointId $binding.AdapterId '' `
@@ -180,6 +218,9 @@ function Invoke-SharedDeviceSetup($Store,[string]$Package,[ValidateSet('Install'
             }
             Recover-SharedContext $Store $record $Package $EndpointId
             Preserve-UnsignedAudio (Join-Path $Package 'audio-policy.json')
+            if ($null -ne $binding -and $null -ne $backup -and $backup.OwnerId -ieq $record.Id) {
+                [IO.File]::Delete((Get-ContextBackupPath $RecoveryDirectory $EndpointId Install))
+            }
         }
     } finally { $lease.Dispose() }
 }

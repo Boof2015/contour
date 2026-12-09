@@ -110,7 +110,8 @@ function installationView(gate){
   };
   const [title,detail,action]=messages[gate],s=setupReports.get(APP.device);
   const unsupported=gate==='not_installed'&&s&&!s.busy&&!s.canInstall;
-  return `<main class="welcome installation-view" aria-labelledby="installationTitle"><h2 id="installationTitle">${esc(title)}</h2><p role="status">${esc(unsupported?deviceMessage(D(),s):detail)}</p>${action?`<button class="prim" data-act="device-setup">${unsupported?'Manage device':action}</button>`:''}</main>`;
+  const status=unsupported||s?.reason==='context_repair'||s?.reason==='context_conflict'?deviceMessage(D(),s):detail;
+  return `<main class="welcome installation-view" aria-labelledby="installationTitle"><h2 id="installationTitle">${esc(title)}</h2><p role="status">${esc(status)}</p>${action?`<button class="prim" data-act="device-setup">${unsupported?'Manage device':action}</button>`:''}</main>`;
 }
 function installationLabel(s){
   if(s?.busy)return {installing:'Installing…',removing:'Uninstalling…',updating:'Updating…',recovering:'Recovering…'}[s.state]||'Checking…';
@@ -161,6 +162,8 @@ function deviceMessage(d,s){
   if(s?.state==='installing')return 'Installing Contour on this device. Audio will return when installation finishes.';
   if(s?.state==='removing')return 'Uninstalling Contour from this device. Your profiles will be kept.';
   if(s?.busy)return 'Checking this device…';
+  if(s?.reason==='context_repair'&&s.canInstall)return s.detail;
+  if(s?.reason==='context_conflict'||s?.reason==='product_removal')return s.detail;
   if(installation(s)==='incomplete')return 'The installation needs attention. Uninstall it before trying again.';
   if(!d.available)return d.state===2?'Enable this device in Windows to use it with Contour.':'Reconnect this device to use it with Contour.';
   if(installation(s)==='installed'){

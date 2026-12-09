@@ -77,6 +77,11 @@ namespace Contour.Deployment {
         public bool Exists(string path) {
             using (var key = root.OpenSubKey(path, false)) { return key != null; }
         }
+        public string[] SubKeys(string path) {
+            using (var key = root.OpenSubKey(path, false)) {
+                return key == null ? new string[0] : key.GetSubKeyNames();
+            }
+        }
         public bool CanWrite(string path) {
             try { using (var key = root.OpenSubKey(path, RegistryKeyPermissionCheck.ReadWriteSubTree,
                 System.Security.AccessControl.RegistryRights.SetValue |

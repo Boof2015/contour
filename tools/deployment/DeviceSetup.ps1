@@ -103,7 +103,7 @@ function Invoke-SetupRecovery($Store, $State, [string] $Package) {
 }
 function Invoke-DeviceSetup($Store, $State, [string] $Package, [string] $Action,
     [scriptblock] $CaptureServices, [scriptblock] $StopAudio, [scriptblock] $StartAudio,
-    [scriptblock] $Checkpoint={param($Point)}, [scriptblock] $VerifyInstalled=$null) {
+    [scriptblock] $Checkpoint={param($Point)}, [scriptblock] $VerifyInstalled=$null,$RecoveredProfile=$null) {
     if ($Action -notin @('Install','Remove')) { throw 'Unknown device setup operation.' }
     Assert-LegacySetupAuthority $State $Package
     $attachment=Read-SetupJson (Get-SetupJournalPath $Package 'journal.json')
@@ -129,7 +129,7 @@ function Invoke-DeviceSetup($Store, $State, [string] $Package, [string] $Action,
             $context=New-ControlContextJournal (New-ControlContextPlan $Store $State.EndpointId)
             Save-ContourJournal $context (Get-SetupJournalPath $Package 'context-journal.json') -CreateNew
             & $Checkpoint 'context-journaled'
-            Invoke-ControlContextApply $Store $context (Get-SetupJournalPath $Package 'context-journal.json') -AllowRestorePrivilege
+            Invoke-ControlContextApply $Store $context (Get-SetupJournalPath $Package 'context-journal.json') -AllowRestorePrivilege -RecoveredProfile $RecoveredProfile
             # Only our newly created User store is removed on detach. The
             # independent profile library in LocalAppData is never touched.
             $context.SavedProfileCleanup=$true

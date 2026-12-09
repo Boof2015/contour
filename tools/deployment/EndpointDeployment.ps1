@@ -7,7 +7,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'ControlContext.ps1')
 . (Join-Path $PSScriptRoot 'RuntimeUpdate.ps1')
-$script:ComponentClassIds=@('{C96CE6C1-7F62-46A5-BDFF-46FCA19567AB}','{C2DB4B2B-8B4D-43C2-BCC3-A2B0D3E8FBA1}')
 
 function Assert-DeploymentId([string]$Id) {
     $guid=[guid]::Empty
