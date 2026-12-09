@@ -1,6 +1,7 @@
 // Real Chromium DOM/layout regression checks with a fake native host. The host
 // never enumerates devices, writes the profile library, or touches live audio.
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http');
+const assert=require('node:assert/strict');
 const {runBrowser}=require('./headless_browser.cjs');
 const ui=path.resolve(process.argv[2]),work=path.resolve(process.argv[3]),preview=process.argv.includes('--preview');
 const edge=[process.env.CONTOUR_TEST_BROWSER,path.join(process.env['ProgramFiles(x86)']||'', 'Microsoft/Edge/Application/msedge.exe'),path.join(process.env.ProgramFiles||'', 'Microsoft/Edge/Application/msedge.exe')].find(p=>p&&fs.existsSync(p));
@@ -18,6 +19,7 @@ const fixture=()=>{
   let startWithWindows=false;
   state.devices.push({id:'test-second',name:'Second test device',channels:2,rate:48000,mask:3,available:true},{id:'test-disconnected',name:'Disconnected test device',channels:0,rate:0,mask:0,available:false,state:8});
   const installed=new Set(['test-output']);
+  state.editor.work.layers[1].on=false;
   let engineUpdate=new URL(location.href).searchParams.has('engine-update');
   if(new URL(location.href).searchParams.has('frame'))window.addEventListener('load',()=>windowState({custom:true,maximized:false}));
   if(engineUpdate)window.addEventListener('load',()=>openSettings('outputs'));
@@ -99,6 +101,29 @@ const checks=async()=>{
   try{
     for(let i=0;i<50&&!P();i++)await wait(20);
     assert(P(),'Editor did not load');
+    const sidebarName=()=>$('.layers input[data-layer-name]');
+    const dblclick=el=>el.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0,detail:2}));
+    const originalNames=LAYERS().map(layer=>layer.name);
+    const nameField=sidebarName();
+    assert(nameField&&document.activeElement===nameField&&nameField.value==='B'&&nameField.selectionStart===0&&nameField.selectionEnd===1,'Double-click did not select the full sidebar name');
+    assert(S.sel===1&&!L().on&&nameField.maxLength===120,'Renaming a disabled layer changed its state or the name limit');
+    nameField.value='  Room left  ';nameField.dispatchEvent(new Event('input',{bubbles:true}));await wait(50);
+    assert(window.testRequests.some(r=>r.op==='recovery_input'&&r.work?.layers[1].name==='Room left')&&window.testEdits.length===0,'Typing a sidebar name did not use recovery-only edits');
+    key(nameField,'Enter');await flush();
+    assert(!sidebarName()&&$('.layers .sel .nm').textContent==='Room left'&&$('#lnIn').value==='Room left'&&window.testEdits.length===1,'Enter did not commit one trimmed rename to both views');
+    for(const [text,finishKey] of [['Discard me','Escape'],['  ','Enter'],['Room left','Enter']]){
+      dblclick($('.layers .sel .mt'));sidebarName().value=text;key(sidebarName(),finishKey);
+      assert(!sidebarName()&&document.activeElement===$('.layers .sel'),'Ending a rename did not return focus to the card');
+    }
+    await flush();assert(L().name==='Room left'&&window.testEdits.length===1,'A cancelled, blank or unchanged rename edited the draft');
+    dblclick($('.layers .sel .mt'));sidebarName().value=originalNames[1];
+    const saveButton=$('#pbox [data-act="save"]'),nextCard=$('[data-layer="0"]');
+    nextCard.focus();nextCard.click();await flush();
+    assert(S.sel===0&&$('#lnIn').value===originalNames[0]&&window.testEdits.length===2&&LAYERS().every((l,i)=>l.name===originalNames[i]),'Blur renamed or selected the wrong layer');
+    assert(saveButton===$('#pbox [data-act="save"]'),'Committing a rename on blur replaced the Save button before it could receive a click');
+    for(const control of $$('[data-layer="1"] button'))dblclick(control);
+    assert(!sidebarName()&&S.sel===0,'Double-clicking a layer control opened rename');
+    results.push('Double-click renames a disabled layer inline; Enter and blur commit once; Escape, blank names and card controls preserve the draft');
     $('#profileBtn').click();$('[data-prof="test-profile"]').click();await wait(60);
     let selected=window.testRequests.find(r=>r.op==='select');
     assert(selected?.id==='test-profile'&&Number.isSafeInteger(selected.requestId),'Profile menu lost entity or reply identity');
@@ -168,7 +193,7 @@ const checks=async()=>{
     assert(LAYERS().map(l=>l.name).join('')==='BCA','Drop did not reorder layers');
     assert(L().name==='A','Drop changed the selected layer');
     assert(window.testEdits.length===count+1,'Drop was not a single native edit');
-    assert(!$('.layer-drag-ghost')&&!layerDrag,'Drag cleanup left a floating layer');
+    assert(!$('.layer-drag-ghost')&&!layerDrag&&!sidebarName(),'Drop left a floating layer or opened rename');
     list=prepare();card=list.children[0];r=card.getBoundingClientRect();bottom=list.children[2].getBoundingClientRect();count=window.testEdits.length;
     pointer(card,'pointerdown',r.left+30,r.top+20);pointer(list,'pointermove',r.left+30,bottom.bottom-10);key(list,'Escape');await wait(30);
     assert(LAYERS().map(l=>l.name).join('')==='BCA'&&window.testEdits.length===count,'Cancelled drag changed EQ');
@@ -463,14 +488,36 @@ const server=http.createServer((req,res)=>{
     res.setHeader('Content-Type','text/html');res.end(html);return;
   }
   if(url.pathname==='/fixture.js'){res.setHeader('Content-Type','text/javascript');res.end(`(${fixture.toString()})();`);return;}
-  if(url.pathname==='/checks.js'){res.setHeader('Content-Type','text/javascript');res.end(`(${checks.toString()})();`);return;}
+  if(url.pathname==='/checks.js'){res.setHeader('Content-Type','text/javascript');res.end(`window.runChecks=${checks.toString()};`);return;}
   const relative=url.pathname.slice(1);if(!['boot.js','editor.js','settings.js','app.js','interactions.js','styles.css','wordmark.svg','fonts/Manrope.ttf'].includes(relative)){res.writeHead(404).end();return;}
   res.setHeader('Content-Type',mime[path.extname(relative)]);res.end(fs.readFileSync(path.join(ui,relative)));
 });
+// Use Chromium's mouse dispatch so pointer capture and the first selection
+// render can affect the target of the second click just as they do in WebView2.
+async function doubleClickLayer(send){
+  const evaluate=async expression=>{
+    const reply=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});
+    if(reply.exceptionDetails)throw Error(reply.exceptionDetails.exception?.description||reply.exceptionDetails.text);
+    return reply.result.value;
+  };
+  let point;
+  while(!point){
+    point=await evaluate(`(() => {
+      const r=document.querySelector('[data-layer="1"] .nm')?.getBoundingClientRect();
+      return window.runChecks && r ? {x:r.left+r.width/2,y:r.top+r.height/2} : null;
+    })()`);
+    if(!point)await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  for(const clickCount of [1,2]){
+    for(const type of ['mousePressed','mouseReleased'])await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount});
+    if(clickCount===1)assert.equal(await evaluate("S.sel===1 && !document.querySelector('.sidebar-name')"),true,'A single click must only select the layer');
+  }
+  await evaluate('void window.runChecks()');
+}
 server.listen(0,'127.0.0.1',async()=>{
   if(preview){console.log(`Offline UI fixture: http://127.0.0.1:${server.address().port}/`);return;}
   try{
-    const result=JSON.parse(await runBrowser({edge,profile,url:`http://127.0.0.1:${server.address().port}/`,resultId:'test-results'}));
+    const result=JSON.parse(await runBrowser({edge,profile,url:`http://127.0.0.1:${server.address().port}/`,resultId:'test-results',interact:doubleClickLayer}));
     for(const check of result.checks)console.log('PASS '+check);
     if(!result.passed)throw Error(result.error);
   }catch(error){console.error(error);process.exitCode=1;}

@@ -3,7 +3,7 @@
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const {setTimeout:delay}=require('node:timers/promises');
 
-async function runBrowser({edge,profile,url,resultId,timeoutMs=45000,args=[]}) {
+async function runBrowser({edge,profile,url,resultId,timeoutMs=45000,args=[],interact}) {
   const controller=new AbortController(),{signal}=controller;
   const timer=setTimeout(()=>controller.abort(Error(`Browser test timed out after ${timeoutMs} ms waiting for #${resultId}`)),timeoutMs);
   const child=spawn(edge,['--headless=new','--disable-gpu','--no-first-run','--disable-background-networking',
@@ -54,6 +54,7 @@ async function runBrowser({edge,profile,url,resultId,timeoutMs=45000,args=[]}) {
       socket.addEventListener('open',()=>{signal.removeEventListener('abort',cancelled);resolve();},{once:true});
       if(signal.aborted)cancelled();
     });
+    if(interact)await interact(send);
     const expression=`({text:document.getElementById(${JSON.stringify(resultId)})?.textContent??null,progress:window.testProgress,html:document.documentElement?.outerHTML||''})`;
     for(;;){
       const reply=await send('Runtime.evaluate',{expression,returnByValue:true});

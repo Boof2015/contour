@@ -119,12 +119,11 @@ function pathOf(r, g, w, h, z) {
   return d;
 }
 // Same ±9 dB scale on every row, so layers compare at a glance
-function preview(l, sel) {
+function preview(l) {
   const g = grid(72), w = 240, h = 34, line = pathOf(resp(l.filters, g), g, w, h, 9);
-  const col = !l.on ? 'var(--text-3)' : sel ? 'var(--text)' : 'var(--text-2)';
   return `<svg class="pv" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><path d="M0 ${h / 2}H${w}" stroke="var(--g-zero)" stroke-width="1" vector-effect="non-scaling-stroke"/>
-    <path d="${line}L${w} ${h / 2}L0 ${h / 2}Z" fill="${col}" opacity="${l.on ? (sel ? .14 : .08) : .04}"/>
-    <path d="${line}" fill="none" stroke="${col}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round" ${l.on ? '' : 'stroke-dasharray="3 3"'}/></svg>`;
+    <path d="${line}L${w} ${h / 2}L0 ${h / 2}Z" fill="currentColor" opacity="var(--preview-fill, .08)"/>
+    <path d="${line}" fill="none" stroke="currentColor" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round" ${l.on ? '' : 'stroke-dasharray="3 3"'}/></svg>`;
 }
 
 // ============================================================ Templates
@@ -138,7 +137,7 @@ function typeSel(f, i) {
 }
 function row(f, i) {
   return `<div class="row${i === S.band ? ' sel' : ''}${f.on ? '' : ' off'}" data-band="${i}" tabindex="0" aria-label="Filter ${i+1}">
-    <span class="sw sm${f.on ? ' on' : ''}" data-bandon="${i}" title="${f.on ? 'Turn off' : 'Turn on'}"></span><span class="badge">${i + 1}</span>${typeSel(f, i)}${field('freq', i, f)}${field('gain', i, f)}${field('q', i, f)}<button class="rm" data-del="${i}" title="Remove filter (Delete)" aria-label="Remove filter ${i+1}">${I('x')}</button></div>`;
+    <span class="sw sm${f.on ? ' on' : ''}" data-bandon="${i}" role="switch" tabindex="0" aria-label="Enable filter" aria-checked="${f.on}" title="${f.on ? 'Turn off' : 'Turn on'}"></span><span class="badge">${i + 1}</span>${typeSel(f, i)}${field('freq', i, f)}${field('gain', i, f)}${field('q', i, f)}<button class="rm" data-del="${i}" title="Remove filter (Delete)" aria-label="Remove filter ${i+1}">${I('x')}</button></div>`;
 }
 function bandsInner() {
   const l = L(); if (!l) return '';
@@ -148,16 +147,28 @@ function bandsInner() {
   return `<div class="bands-h"><span>Filters</span><span class="n">${n} of ${MAXF}</span><button class="add" id="addBand" ${n>=MAXF?'disabled title="This layer has the maximum of '+MAXF+' filters"':''}>${I('plus')}Add filter</button></div>${body}`;
 }
 function editorView() {
-  const d = D(), ls = LAYERS(), l = L();
+  const d = D(), ls = LAYERS();
   const layers = ls.map((x, i) => `<li tabindex="0" role="button" aria-label="${esc(x.name)}" data-layer="${i}" class="${i === S.sel ? 'sel' : ''}${x.on ? '' : ' off'}">
       <span class="nm">${esc(x.name)}</span><button class="sw sm${x.on ? ' on' : ''}" data-layeron="${i}" aria-label="Enable ${esc(x.name)}" aria-pressed="${x.on}"></button>
       <span class="mt">${targetSummary(d, x, true)} · ${x.filters.length} filter${x.filters.length === 1 ? '' : 's'}</span>
-      ${preview(x, i === S.sel)}
+      ${preview(x)}
       <div class="layer-actions" aria-label="Layer actions">${[['up','Move up',i===0],['down','Move down',i===ls.length-1],['trash','Delete layer',false]].map(([action,label,disabled])=>`<button class="ib" data-layer-action="${action}" data-index="${i}" title="${label}" aria-label="${label}: ${esc(x.name)}" ${disabled?'disabled':''}>${I(action)}</button>`).join('')}</div>
     </li>`).join('');
-  const main = l ? `
+  return `<div class="body">
+      <aside class="side">
+        <div id="pbox">${profileBox()}</div>
+        <div class="side-h"><span>Layers</span><button class="ib" data-act="add-layer" title="New layer">${I('plus')}</button></div>
+        <ul class="layers">${layers || '<li class="empty-l" style="cursor:default">No layers yet.</li>'}</ul>
+        <button class="prim" data-act="import">Import filters</button>
+      </aside>
+      ${layerEditorView()}
+    </div>`;
+}
+function layerEditorView() {
+  const l = L(), d = D();
+  return l ? `
       <main class="main">
-        <div class="lh"><input class="ln-in" id="lnIn" value="${esc(l.name)}" spellcheck="false" aria-label="Layer name" maxlength="120">
+        <div class="lh"><input class="ln-in" id="lnIn" data-layer-name="${S.sel}" value="${esc(l.name)}" spellcheck="false" aria-label="Layer name" maxlength="120">
           <button class="chf${S.pop === 'channels' ? ' open' : ''}" id="chBtn" title="Which channels this layer processes"><span class="k">Channels</span><span class="v">${targetSummary(d, l)}</span>${I('chev')}</button>
           <div class="gainbox">${field('lgain', 0, null)}</div>
           <button class="ib${S.pop === 'layermenu' ? ' open' : ''}" id="layerMenuBtn" title="Layer actions">${I('dots')}</button></div>
@@ -169,15 +180,6 @@ function editorView() {
         <div class="bands" id="bands">${bandsInner()}</div>
       </main>`
     : `<main class="main" style="grid-template-rows:1fr"><div class="well"><div class="empty">This profile has no layers. Add one or import filters.</div></div></main>`;
-  return `<div class="body">
-      <aside class="side">
-        <div id="pbox">${profileBox()}</div>
-        <div class="side-h"><span>Layers</span><button class="ib" data-act="add-layer" title="New layer">${I('plus')}</button></div>
-        <ul class="layers">${layers || '<li class="empty-l" style="cursor:default">No layers yet.</li>'}</ul>
-        <button class="prim" data-act="import">Import filters</button>
-      </aside>
-      ${main}
-    </div>`;
 }
 function channelPicker(d, l) {
   const n = chCount(d);

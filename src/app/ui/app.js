@@ -70,18 +70,18 @@ function rawWork(){return JSON.parse(JSON.stringify(P().work,(k,v)=>k==='coeffic
 // undo history. The normal blur/Enter path remains the editing commit.
 let inputRecoveryTicket=0,inputRecoveryPending=false;
 document.addEventListener('input',async e=>{
-  const el=e.target;if(!P()||editorGate()||!el.matches?.('.win .fld input,#lnIn'))return;
+  const el=e.target;if(!P()||editorGate()||!el.matches?.('.win .fld input,[data-layer-name]'))return;
   const ticket=++inputRecoveryTicket;inputRecoveryPending=true;
   try{
     await flush();if(ticket!==inputRecoveryTicket||document.activeElement!==el)return;
-    const work=rawWork(),layer=work.layers[S.sel];if(!layer)return;
-    if(el.id==='lnIn'){if(!el.value.trim()){await rpc('recovery_input',{clear:true});return;}layer.name=el.value.trim();}
+    const work=rawWork(),layer=work.layers[el.dataset.layerName??S.sel];if(!layer)return;
+    if(el.hasAttribute('data-layer-name')){if(!el.value.trim()){await rpc('recovery_input',{clear:true});return;}layer.name=el.value.trim();}
     else {const value=parse(el.dataset.k,el.value);if(value===null){await rpc('recovery_input',{clear:true});return;}setLayerField(layer,el.dataset.k,+el.dataset.i,value);}
     await rpc('recovery_input',{id:P().id,revision:P().revision,work});
   }catch{} // Invalid or superseded input is never applied to audio.
 });
 document.addEventListener('focusout',e=>{
-  if(!inputRecoveryPending||!e.target.matches?.('.win .fld input,#lnIn'))return;
+  if(!inputRecoveryPending||!e.target.matches?.('.win .fld input,[data-layer-name]'))return;
   inputRecoveryPending=false;++inputRecoveryTicket;rpc('recovery_input',{clear:true}).catch(()=>{});
 });
 function rpc(op,args={}) {
@@ -137,12 +137,26 @@ function endGesture(){if(gesture){gesture=false;flush().then(()=>rpc('end')).cat
 function pushNudge(){beginGesture();clearTimeout(nudgeTimer);nudgeTimer=setTimeout(endGesture,300);}
 function undo(){endGesture();command('undo');}
 function redo(){endGesture();command('redo');}
-function edit(fn){if(editorGate())return;flush().catch(()=>{});fn();fixSel();queueEdit();render();}
+function edit(fn,redraw=render){if(editorGate())return;flush().catch(()=>{});fn();fixSel();queueEdit();redraw();}
 function addBand(f){if(!L()||L().filters.length>=MAXF)return;edit(()=>{L().filters.push(f);S.band=L().filters.length-1;});}
 function selectBand(i){S.band=i;$$('[data-band]').forEach(el=>el.classList.toggle('sel',+el.dataset.band===i));draw();}
 function refreshChrome(){
-  if(!APP)return;const pb=$('#pbox');if(pb)pb.innerHTML=profileBox();
-  const ub=$('#undoBox');if(ub)ub.innerHTML=undoBox();statusbar();
+  if(!APP)return;
+  const box=$('#pbox'),p=P();
+  if(box&&p){
+    const actions=box.querySelector('.dirty');
+    if(p.dirty&&!actions){
+      box.querySelector('#profileBtn .ico').insertAdjacentHTML('beforebegin',unsavedDot);
+      box.insertAdjacentHTML('beforeend',profileSaveActions);
+    }else if(!p.dirty&&actions){
+      box.querySelector('.dot')?.remove();
+      actions.remove();
+    }
+  }
+  const undo=$('#undoBox [data-act="undo"]'),redo=$('#undoBox [data-act="redo"]');
+  if(undo)undo.disabled=!p?.undo;
+  if(redo)redo.disabled=!p?.redo;
+  statusbar();
 }
 function refresh(changed=true){
   if(changed)queueEdit();const l=L();if(!l)return;
@@ -152,15 +166,17 @@ function refresh(changed=true){
     if(k!=='lgain'&&(!f||(k==='gain'&&!hasGain(f.type))))return;
     const [v,u]=show(k,k==='lgain'?l.gain:f[k]);el.value=v;el.dataset.unit=u;el.nextElementSibling.textContent=u;
   });
-  const pv=$(`.layers li[data-layer="${S.sel}"] .pv`);if(pv)pv.outerHTML=preview(l,true);
+  const pv=$(`.layers li[data-layer="${S.sel}"] .pv`);if(pv)pv.outerHTML=preview(l);
   refreshChrome();draw();
 }
+const unsavedDot='<span class="dot" title="Unsaved changes"></span>';
+const profileSaveActions='<div class="dirty"><span>Unsaved changes</span><button class="lnk" data-act="revert">Revert</button><button class="sbtn" data-act="save">Save</button></div>';
 function profileBox(){
   const p=P();if(!p)return '';
   const uses=APP.profiles.find(q=>q.id===p.id)?.usedBy?.length||0;
-  return `<button class="pbtn" id="profileBtn" title="Switch profile"><span class="pn">${esc(p.name)}</span><span class="pl">${p.channels===2?'Stereo':p.channels+' channels'}</span>${p.dirty?'<span class="dot" title="Unsaved changes"></span>':''}${I('chev')}</button>
+  return `<button class="pbtn" id="profileBtn" title="Switch profile"><span class="pn">${esc(p.name)}</span><span class="pl">${p.channels===2?'Stereo':p.channels+' channels'}</span>${p.dirty?unsavedDot:''}${I('chev')}</button>
     ${uses>1?`<div class="profile-devices" title="Edits preview on this device. Saving updates every device using this profile.">Used on ${uses} devices</div>`:''}
-    ${p.dirty?'<div class="dirty"><span>Unsaved changes</span><button class="lnk" data-act="revert">Revert</button><button class="sbtn" data-act="save">Save</button></div>':''}`;
+    ${p.dirty?profileSaveActions:''}`;
 }
 function undoBox(){return P()&&!editorGate()?`<button class="ib" data-act="undo" title="Undo (Ctrl+Z)" aria-label="Undo" ${P().undo?'':'disabled'}>${I('undo')}</button><button class="ib" data-act="redo" title="Redo (Ctrl+Y)" aria-label="Redo" ${P().redo?'':'disabled'}>${I('redo')}</button>`:'';}
 function titlebar(){return `<div class="tb"><div class="brand">${WORDMARK}</div>${S.view==='settings'?'<span class="settings-caption">Settings</span>':`<button class="chip" id="devBtn">${I('speaker')}<span class="device-name">${esc(D().name)}</span>${I('chev')}</button>`}<span class="grow"></span>${S.view==='editor'?`<span id="undoBox" style="display:flex;gap:2px">${undoBox()}</span><button class="ib" data-act="profiles" title="Profiles" aria-label="Profiles">${I('grid')}</button><button class="ib" data-act="settings" title="Settings" aria-label="Settings">${I('settings')}</button>`:''}${S.view==='settings'||!editorGate()?`<span class="power">EQ<button class="sw${APP.eqEnabled===false?'':' on'}" data-act="eq" aria-label="Enable EQ globally" aria-pressed="${APP.eqEnabled!==false}" ${setupOperation?'disabled':''}></button></span>`:''}${windowButtons()}</div>`;}
@@ -336,8 +352,6 @@ function render(){
   renderedProfile=key;
   $('#win').innerHTML='<div class="resize-top" data-resize="resize-top" aria-hidden="true"><i data-resize="resize-top-left"></i><i data-resize="resize-top-right"></i></div>'+titlebar()+(S.view==='settings'?settingsView():S.view==='library'?profileLibraryView():gate?installationView(gate):P()?editorView():welcome())+(S.view==='editor'&&gate?'':'<div class="statusbar" id="statusbar" aria-label="Output status"></div>');
   if($('.layers'))$('.layers').scrollTop=layerScroll;if($('#bands'))$('#bands').scrollTop=bandScroll;
-  // Add keyboard semantics to switches inherited from the approved drawing.
-  $$('.sw:not(button)').forEach(el=>{el.role='switch';el.tabIndex=0;el.setAttribute('aria-checked',el.classList.contains('on'));el.setAttribute('aria-label','Enable filter');});
   bindGraph();statusbar();renderOver();draw();updateSettingsStatus();
   loadProfilePreviews();
   ensureEditorCheck();
@@ -456,6 +470,57 @@ function commitImport(){
   S.modal=null;S.pop=null;edit(()=>{if(m.mode==='replace')LAYERS()[S.sel]=layer;else{LAYERS().push(layer);S.sel=LAYERS().length-1;}S.band=0;});
 }
 
+function selectLayer(card){
+  const index=+card.dataset.layer;
+  if(index===S.sel){
+    if(S.band!==0)selectBand(0);
+    return;
+  }
+  S.sel=index;
+  S.band=0;
+  $('.layers .sel')?.classList.remove('sel');
+  card.classList.add('sel');
+  const scroll=$('#bands').scrollTop;
+  $('.main').outerHTML=layerEditorView();
+  $('#bands').scrollTop=scroll;
+  bindGraph();
+  draw();
+}
+function beginLayerRename(card){
+  selectLayer(card);
+  const label=card.querySelector('.nm');
+  const input=$('#lnIn').cloneNode(false);
+  const profileId=P().id;
+  input.removeAttribute('id');
+  input.className='sidebar-name';
+  input.value=L().name;
+  label.hidden=true;
+  label.after(input);
+  input.addEventListener('focusout',()=>{
+    if(P()?.id===profileId)commitLayerName(input);
+    label.hidden=false;
+    input.remove();
+  },{once:true});
+  input.focus({preventScroll:true});
+  input.select();
+}
+function commitLayerName(input){
+  const index=+input.dataset.layerName,layer=LAYERS()[index];
+  if(!layer||!input.isConnected)return;
+  const name=input.value.trim()||layer.name;
+  input.value=name;
+  if(name===layer.name)return;
+  // Keep the control receiving the click mounted when a blur commits the name.
+  edit(()=>{layer.name=name;},()=>{
+    const card=$(`.layers [data-layer="${index}"]`);
+    card.querySelector('.nm').textContent=name;
+    card.setAttribute('aria-label',name);
+    card.querySelector('[data-layeron]').setAttribute('aria-label','Enable '+name);
+    card.querySelectorAll('[data-layer-action]').forEach(button=>button.setAttribute('aria-label',button.title+': '+name));
+    if(index===S.sel)$('#lnIn').value=name;
+    publishTray();
+  });
+}
 function captureLayerPositions(){return new Map($$('.layers [data-layer]').map(el=>[LAYERS()[+el.dataset.layer],el.getBoundingClientRect()]));}
 function animateLayerPositions(before){
   if(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)return;
@@ -547,7 +612,7 @@ document.addEventListener('click',async e=>{
   const lo=t.closest('[data-layeron]');if(lo){edit(()=>{const l=LAYERS()[+lo.dataset.layeron];l.on=!l.on;});return;}
   const bo=t.closest('[data-bandon]');if(bo){edit(()=>{const f=L().filters[+bo.dataset.bandon];f.on=!f.on;});return;}
   const la=t.closest('[data-layer-action]');if(la){layerAction(+la.dataset.index,la.dataset.layerAction);return;}
-  const layer=t.closest('[data-layer]');if(layer){S.sel=+layer.dataset.layer;S.band=0;render();return;}
+  const layer=t.closest('[data-layer]');if(layer){if(!t.closest('input'))selectLayer(layer);return;}
   const band=t.closest('[data-band]');if(band&&!t.closest('.fld,button')){selectBand(+band.dataset.band);band.focus({preventScroll:true});return;}
   const act=t.closest('[data-act]')?.dataset.act;if(!act)return;
   if(!['theme','status','setup','device-setup','settings','back-eq','refresh-devices','retry-master','eq','new-profile','profiles','import-profile'].includes(act)&&!P())return;
@@ -585,7 +650,7 @@ document.addEventListener('click',async e=>{
     }
   }
 });
-document.addEventListener('change',e=>{if(e.target.id==='profileFile'){const file=e.target.files[0];e.target.value='';importProfileFile(file);return;}if(e.target.id==='lnIn'){const value=e.target.value.trim();if(value)edit(()=>L().name=value);else e.target.value=L().name;}});
+document.addEventListener('change',e=>{if(e.target.id==='profileFile'){const file=e.target.files[0];e.target.value='';importProfileFile(file);return;}if(e.target.id==='lnIn')commitLayerName(e.target);});
 document.addEventListener('keydown',e=>{
   if(e.key==='Tab'&&S.modal){const items=$$('.dlg button:not(:disabled),.dlg input:not(:disabled):not([hidden]),.dlg textarea');const first=items[0],last=items.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}}
   if((e.key==='Enter'||e.key===' ')&&(e.target.matches('.sw:not(button)')||e.target.matches('[data-layer]'))){e.preventDefault();e.target.click();}
