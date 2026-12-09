@@ -132,6 +132,38 @@ void bridge() {
     require(SUCCEEDED(store->SetValue(preview_status_key,invalid)),"write malformed fixture");
     require(client.poll().feedback==PreviewFeedback::disconnected,"wrong property type accepted");
 }
+void read_only_connection() {
+    const auto backing=Microsoft::WRL::Make<control_test::Store>();
+    const auto endpoint=Microsoft::WRL::Make<control_test::Endpoint>(backing.Get());
+    endpoint->volatile_write_result=E_ACCESSDENIED;
+    PreviewStatus heartbeat{};
+    heartbeat.runtime=id(); heartbeat.sample_rate=48000; heartbeat.channels=2; heartbeat.heartbeat_ms=GetTickCount64();
+    const auto encoded=encode_status(heartbeat);
+    write_control_value(*backing.Get(),preview_status_key,encoded);
+    const auto reader=open_control_store_for_read(endpoint.Get());
+    require(reader && read_control_value(*reader.Get(),preview_status_key,max_status_bytes)==encoded,"Read-only heartbeat unavailable");
+    Microsoft::WRL::ComPtr<IPropertyStore> writer;
+    require(open_control_store(endpoint.Get(),&writer)==E_ACCESSDENIED && !writer,"Write access was silently downgraded");
+
+    const auto expect_denial=[&](std::string_view operation) {
+        try { open_control_store_for_read(endpoint.Get()); }
+        catch (const std::runtime_error& error) {
+            const std::string_view detail=error.what();
+            require(detail.find(operation)!=detail.npos && detail.find("0x80070005")!=detail.npos,"Missing failed operation or HRESULT");
+            return;
+        }
+        throw std::runtime_error("Expected connection access denial");
+    };
+    endpoint->volatile_read_result=E_ACCESSDENIED;
+    expect_denial("open this device's volatile");
+    endpoint->activation_result=E_ACCESSDENIED;
+    expect_denial("activate this device's Contour effects");
+    endpoint->activation_result=E_NOINTERFACE;
+    require(!open_control_store_for_read(endpoint.Get()),"Missing interface reported a connection");
+    endpoint->activation_result=S_OK;
+    endpoint->volatile_read_result=E_NOTFOUND;
+    require(!open_control_store_for_read(endpoint.Get()),"Missing volatile store reported a connection");
+}
 void saved_settings() {
     const auto store=Microsoft::WRL::Make<control_test::Store>();
     const auto preview=Microsoft::WRL::Make<control_test::Store>();
@@ -203,6 +235,7 @@ int main() {
     suite.run("bounded protocol, complete envelopes, versioning, and identity validation",roundtrips);
     suite.run("actual-rate/channel validation, audio acknowledgement, rejection, and stale requests",server_validation);
     suite.run("property-store preview, coalescing, stale status, restart, reconnect, and stop",bridge);
+    suite.run("read-only heartbeat, write denial, and effects store diagnostics",read_only_connection);
     suite.run("persistent settings, save/revert checkpoint, failed writes/commit/readback, and invalid data",saved_settings);
     suite.run("compiled processing identity, initial-frame evidence, crossfades, coalescing, rejection, stop",processing_evidence);
     const auto result=suite.finish(); CoUninitialize(); return result;

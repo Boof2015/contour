@@ -26,6 +26,8 @@ async function main(){
   evaluate(`prioritizeCheck(${JSON.stringify(ids[1])});`);
   report(ids[2]);await inspect(ids[1]);
   const details=evaluate(`deviceDetails(APP.devices[2],setupReports.get(APP.device))`);
+  const withDiagnostic=evaluate(`deviceDetails(APP.devices[2],{...setupReports.get(APP.device),inspectionDiagnostic:'<native> failed (0x80070005)'})`);
+  assert.match(withDiagnostic,/<details class="troubleshooting">.*&lt;native&gt; failed \(0x80070005\).*<\/details>/s);
   assert.match(details,/data-setup-act="install"\s*>/,'Another device check disabled Install on a completed row');
   assert.doesNotMatch(details,/allow unsigned audio effects/,'Existing Windows compatibility setting should not show a change notice');
   const changingPolicy=evaluate(`deviceDetails(APP.devices[2],{...setupReports.get(APP.device),enablesUnsignedAudio:true})`);

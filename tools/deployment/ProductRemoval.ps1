@@ -139,16 +139,7 @@ function ConvertFrom-RemovalValue($Value) {
 }
 function Assert-ProductRemovalReferences($Store,$Changes,[string]$RegisteredPackage) {
     $audio='SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio'
-    $references=@()
-    if ($Store.Exists($audio)) {
-        foreach ($entry in $Store.Entries($audio)) {
-            if ($entry.Name -notlike ($script:EffectPrefix+'*')) { continue }
-            $text=ConvertFrom-RemovalValue $entry.Value
-            foreach ($id in $script:ClassIds) {
-                if ($text.IndexOf($id,[StringComparison]::OrdinalIgnoreCase) -ge 0) { $references+=@($entry);break }
-            }
-        }
-    }
+    $references=@(Get-ContourEffectReferences $Store $audio)
     $classes='SOFTWARE\Classes\CLSID'
     if ($Store.Exists($classes)) {
         foreach ($entry in $Store.Entries($classes)) {
@@ -163,20 +154,49 @@ function Assert-ProductRemovalReferences($Store,$Changes,[string]$RegisteredPack
     }
 }
 function Get-ProductRemovalContexts($Record,[string]$Package) {
-    $entries=if ($Record.Original.Schema -eq 3) { @($Record.Original.Contexts) }
-        else { @([pscustomobject]@{EndpointId=$Record.EndpointId;ContextState='Provisioning'}) }
+    $entries=@(if ($Record.Original.Schema -eq 3) { $Record.Original.Contexts }
+        else { [pscustomobject]@{EndpointId=$Record.EndpointId} })
+    # A protected per-output journal can outlive its shared catalog entry.
+    if ($Record.Original.Schema -eq 3) {
+        foreach ($file in Get-ChildItem -LiteralPath $Package -File -Filter 'context-*.json') {
+            $guid=[guid]::Empty
+            if (-not [guid]::TryParseExact($file.BaseName.Substring(8),'D',[ref]$guid)) { continue }
+            $id='{0.0.0.00000000}.'+$guid.ToString('B')
+            if (-not @($entries | Where-Object { $_.EndpointId -ieq $id }).Count) {
+                $entries+=@([pscustomobject]@{EndpointId=$id})
+            }
+        }
+    }
     foreach ($entry in $entries) {
         $path=if ($Record.Original.Schema -eq 3) { Get-SharedContextPath $Package $entry.EndpointId }
             else { Join-Path $Package 'context-journal.json' }
-        if (-not (Test-Path -LiteralPath $path)) {
-            if ($entry.ContextState -eq 'Ready') { throw 'A saved context recovery record is missing.' }
-            continue
+        if (-not (Test-Path -LiteralPath $path) -and $entry.EndpointId -ieq $Record.EndpointId) {
+            $path=Join-Path $Package 'context-journal.json'
         }
+        # Missing journals fall through to the registry inventory after detach.
+        if (-not (Test-Path -LiteralPath $path)) { continue }
         $journal=Read-SetupJson $path;Assert-ControlContextPlan $journal.Plan
-        if ($journal.Plan.EndpointId -cne $entry.EndpointId) { throw 'Context journal belongs to another endpoint.' }
+        if ($journal.Plan.EndpointId -ine $entry.EndpointId) { throw 'Context journal belongs to another endpoint.' }
+        # A completed journal has relinquished these keys. Any new contents
+        # must pass the same inspection as a context without a journal.
+        if ($journal.State -eq 'Restored') { continue }
         [pscustomobject]@{Path=$path;Journal=$journal}
     }
 }
+function Get-ResidualContextRepairs($Store,[string]$Directory,[scriptblock]$VerifyOwner,[string[]]$ManagedEndpoints=@()) {
+    foreach ($id in @(Get-RenderContextEndpoints $Store)) {
+        if ($ManagedEndpoints -contains $id) { continue }
+        $null=& $VerifyOwner $id
+        Get-ContextRepair $Store $id $Directory Remove
+    }
+}
+function Remove-ResidualContexts($Store,[string]$Directory,[scriptblock]$VerifyOwner,[scriptblock]$Checkpoint) {
+    # Inspect all remaining endpoints before taking the first one into recovery.
+    $repairs=@(Get-ResidualContextRepairs $Store $Directory $VerifyOwner)
+    foreach ($repair in $repairs) { Invoke-ContextRepair $Store $repair $Directory $Checkpoint }
+    if (@(Get-RenderContextEndpoints $Store).Count) { throw 'Device contexts remain. Retry Contour removal.' }
+}
+
 function New-ProductRemovalRecord($Store,[string]$Package,[scriptblock]$CaptureServices) {
     $original=Read-SetupJson (Join-Path $Package 'device-setup.json')
     if ($original.Schema -eq 4) { Assert-ProductRemovalRecord $original;return $original }
@@ -198,7 +218,7 @@ function Invoke-ProductRemoval($Store,[string]$Package,
     [Parameter(Mandatory=$true)][scriptblock]$CaptureServices,
     [Parameter(Mandatory=$true)][scriptblock]$StopAudio,
     [Parameter(Mandatory=$true)][scriptblock]$StartAudio,
-    [scriptblock]$Checkpoint={param($Point)}) {
+    [scriptblock]$Checkpoint={param($Point)},[scriptblock]$VerifyOrphanOwner={param($Endpoint)}) {
     $path=Join-Path $Package 'device-setup.json'
     $record=New-ProductRemovalRecord $Store $Package $CaptureServices
     $changes=@(Get-ProductRemovalChanges $record $Package)
@@ -206,6 +226,7 @@ function Invoke-ProductRemoval($Store,[string]$Package,
     if ($record.State -eq 'Removed') {
         Assert-ProductRemovalValues $Store @($changes | ForEach-Object { [pscustomobject]@{Path=$_.Path;Name=$_.Name;Before=$_.After;After=$_.After;EndpointId=$_.EndpointId} })
         Assert-ProductRemovalReferences $Store @() $attachment.Plan.Package
+        Remove-ResidualContexts $Store $Package $VerifyOrphanOwner $Checkpoint
         return
     }
     # Persist authority and the original running services before stopping audio.
@@ -240,6 +261,7 @@ function Invoke-ProductRemoval($Store,[string]$Package,
             }
             $null=& $Checkpoint ('removal-context-'+$index++)
         }
+        Remove-ResidualContexts $Store $Package $VerifyOrphanOwner $Checkpoint
         $index=0
         foreach ($change in $globals) {
             Invoke-ProductRemovalChange $Store $change
@@ -249,6 +271,7 @@ function Invoke-ProductRemoval($Store,[string]$Package,
             if (-not $Store.DeleteEmpty($key)) { throw ('Unrecognized registration data was kept: '+$key) }
         }
         Assert-ProductRemovalReferences $Store @() $attachment.Plan.Package
+        if (@(Get-RenderContextEndpoints $Store).Count) { throw 'Device contexts remain. Retry Contour removal.' }
         Preserve-UnsignedAudio (Join-Path $Package 'audio-policy.json')
         $complete=$true
     } finally {

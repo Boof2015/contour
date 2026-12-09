@@ -29,7 +29,7 @@ function Read-EffectClassList($Raw) {
 function Assert-CompositePlacement($Placement) {
     if ($Placement.Kind -cne 'CompositeEndpoint' -or
         (($Placement.Guards.Name -join '|') -cne ((@(Get-CompositeGuardNames)) -join '|'))) { throw 'Invalid composite placement.' }
-    $own=@($script:ClassIds)+@('{C96CE6C1-7F62-46A5-BDFF-46FCA19567AB}','{C2DB4B2B-8B4D-43C2-BCC3-A2B0D3E8FBA1}')
+    $own=$script:ClassIds+$script:ComponentClassIds
     for ($i=0;$i -lt 6;++$i) {
         $raw=$Placement.Guards[$i].Value
         if ($null -ne $raw) {

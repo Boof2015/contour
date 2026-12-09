@@ -1,7 +1,7 @@
 param([string]$BinaryDirectory,[string]$WorkDirectory,[string]$Worker,[string]$CrashAt)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot '..\tools\deployment\ProductRemoval.ps1')
+. (Join-Path $PSScriptRoot '..\tools\deployment\SetupHost.ps1')
 function Assert($Value,[string]$Message) { if (-not $Value) { throw $Message } }
 function Fails([scriptblock]$Run) { $failed=$false;try { $null=& $Run } catch { $failed=$true };Assert $failed 'Expected safe rejection.' }
 function Callbacks([string]$Package) {
@@ -126,7 +126,100 @@ try {
         Invoke-ProductRemoval $f.Store $f.Package @callbacks
         ++$passed;Write-Output "PASS $mode removal is complete, preserves vendor effects/compatibility, and can be retried"
     }
-    foreach ($scope in @('Render','Capture','OtherClass','ForeignValue')) {
+    & {
+        # Use the production fresh-install coordinator with fixture package
+        # metadata, isolated registry/service adapters and a temporary backup.
+        $f=New-Fixture;$callbacks=Callbacks $f.Package
+        Invoke-ProductRemoval $f.Store $f.Package @callbacks
+        $c='{0.0.0.00000000}.{33333333-3333-4333-8333-333333333333}'
+        $f.Store.Create(((Get-EndpointPath $c)+'\FxProperties'))
+        $fixtureRecovery=Join-Path $work 'standalone-context-recovery'
+        [void][IO.Directory]::CreateDirectory($fixtureRecovery)
+        function Get-ContextRecoveryDirectory([switch]$Create) { $fixtureRecovery }
+        function Assert-NoUnmanagedContextOwner([string]$EndpointId) {}
+        function New-SetupPlan($Store) {
+            $info.Endpoint=[pscustomobject]@{Id=$EndpointId;Name='Recovered A';State=1;Channels=2;SampleRate=48000}
+            New-ContourPlan $Store $info (Join-Path $BinaryDirectory 'contour-apo.dll') ('A'*64) ([guid]::NewGuid().ToString('D'))
+        }
+        $savedText=[Text.Encoding]::UTF8.GetBytes("CONTOUR 1 48000 2`nBypass 0`nEnd`n")
+        $saved=[BitConverter]::ToString(([byte[]](0x11,0x10,0,0)+[BitConverter]::GetBytes($savedText.Length)+$savedText)).Replace('-','')
+        foreach ($device in @($f.A,$f.B,$c)) {
+            $keys=@(Get-ControlContextKeys $device)
+            $f.Store.Create($keys[0]);$f.Store.Create($keys[2])
+            $f.Store.Write($keys[2],$script:ControlContextId+',4',3,$saved)
+        }
+        $fxB=(Get-EndpointPath $f.B)+'\FxProperties';$fxC=(Get-EndpointPath $c)+'\FxProperties'
+        $baselineB=$f.Store.Snapshot($fxB);$baselineC=$f.Store.Snapshot($fxC)
+        $profileDir=Join-Path $work 'fixture-profile\AppData\Local\Contour';[void][IO.Directory]::CreateDirectory($profileDir)
+        $library=Join-Path $profileDir 'profiles.contour-library';[IO.File]::WriteAllBytes($library,$savedText)
+        $hash=(Get-FileHash -LiteralPath $library).Hash
+        $unknown=(Get-ControlContextKeys $f.A)[0]+'\ForeignChild'
+        $f.Store.Create($unknown)
+        $before=$f.Store.Snapshot('SOFTWARE')
+        Fails { Prepare-FreshSetup $f.Store $f.A $fixtureRecovery }
+        Fails { Remove-ResidualContexts $f.Store $fixtureRecovery {} {} }
+        Assert ($f.Store.Snapshot('SOFTWARE') -ceq $before) 'An unknown empty subkey was modified.'
+        Assert ($f.Store.DeleteEmpty($unknown)) 'Fixture cleanup failed.'
+        $fxA=(Get-EndpointPath $f.A)+'\FxProperties'
+        $f.Store.Write($fxA,$script:EffectPrefix+'15',7,((ConvertTo-HexString $script:ComponentClassIds[0])+'0000'))
+        Fails { Get-SetupContextRepair $f.Store $f.A $fixtureRecovery -NoPackage }
+        $f.Store.DeleteValue($fxA,$script:EffectPrefix+'15')
+        $before=$f.Store.Snapshot('SOFTWARE')
+        Assert ($null -ne (Get-SetupContextRepair $f.Store $f.A $fixtureRecovery -NoPackage)) 'Inspect missed orphan.'
+        Assert ($f.Store.Snapshot('SOFTWARE') -ceq $before -and -not @(Get-ChildItem $fixtureRecovery).Count) 'Inspect mutated recovery state.'
+        Fails { Prepare-FreshSetup $f.Store $f.A $fixtureRecovery { param($Point) if ($Point -eq 'context-cleaned') { throw 'Interrupted before package creation.' } } }
+        $prepared=Prepare-FreshSetup $f.Store $f.A $fixtureRecovery
+        $staged=Join-Path $work $prepared.Plan.Id;[void][IO.Directory]::CreateDirectory($staged)
+        Save-ContourJournal (New-ContourJournal $prepared.Plan) (Join-Path $staged 'journal.json') -CreateNew
+        $state=New-SetupState $prepared.Plan;Save-SetupState $state $staged;$callbacks=Callbacks $staged
+        Invoke-DeviceSetup $f.Store $state $staged Install $callbacks.CaptureServices $callbacks.StopAudio $callbacks.StartAudio -RecoveredProfile (Get-RecoveredProfile $prepared.Repair)
+        Assert ($f.Store.Read((Get-ControlContextKeys $f.A)[2],$script:ControlContextId+',4').Data -ceq $saved) 'Fresh install lost endpoint EQ.'
+        Assert ($f.Store.Snapshot($fxB) -ceq $baselineB -and $f.Store.Snapshot($fxC) -ceq $baselineC) 'Selected-device install touched another output.'
+        ConvertTo-SharedSetup $f.Store $staged 'USB\A\1'
+        Invoke-SharedDeviceSetup $f.Store $staged Install $f.B 'B' 'USB\B\2' @callbacks -VerifyRegistration { $true } -VerifyApplied { $true } -RecoveryDirectory $fixtureRecovery
+        Assert ((Read-DeploymentState (Join-Path $staged 'endpoints.json')).Bindings.Count -eq 2) 'Second repair disabled the first device.'
+        Assert ($f.Store.Snapshot($fxC) -ceq $baselineC -and (Get-FileHash -LiteralPath $library).Hash -ceq $hash) 'Repair changed the third device or profile library.'
+    }
+    ++$passed;Write-Output 'PASS three orphaned contexts, interrupted first install without a package, second install with active runtime and saved EQ'
+    $f=New-Fixture;$callbacks=Callbacks $f.Package;Invoke-ProductRemoval $f.Store $f.Package @callbacks
+    $standalone=Join-Path $work 'standalone-removal';[void][IO.Directory]::CreateDirectory($standalone)
+    foreach ($device in @($f.A,$f.B)) {
+        $keys=@(Get-ControlContextKeys $device)
+        $f.Store.Create($keys[0]);$f.Store.Create($keys[3]);$f.Store.Write($keys[3],$script:ControlContextId+',5',3,'ABCD')
+    }
+    Fails { Remove-ResidualContexts $f.Store $standalone {} {param($Point) if ($Point -eq 'context-value-removed') { throw 'Interrupted uninstall.' }} }
+    Remove-ResidualContexts $f.Store $standalone {} {}
+    Assert (-not @(Get-RenderContextEndpoints $f.Store).Count) 'Retry without a package left device contexts.'
+    ++$passed;Write-Output 'PASS standalone uninstall resumes a partial cleanup without a runtime package'
+    foreach ($mode in @('Legacy','Shared')) {
+        $f=New-Fixture -Shared:($mode -eq 'Shared');$callbacks=Callbacks $f.Package
+        $journal=if ($mode -eq 'Shared') { Get-SharedContextPath $f.Package $f.A } else { Join-Path $f.Package 'context-journal.json' }
+        [IO.File]::Delete($journal)
+        [IO.File]::Delete((Join-Path $f.Package 'context-journal.json'))
+        # Registry-only rendering endpoint with an empty context, absent from
+        # every catalog and from active-device enumeration.
+        $c='{0.0.0.00000000}.{33333333-3333-4333-8333-333333333333}'
+        $context=(Get-ControlContextKeys $c)[0];$f.Store.Create($context)
+        $f.Store.Write((Get-EndpointPath $c),'DeviceState',4,'08000000')
+        foreach ($change in $f.Plan.Changes) {
+            if ($change.Path -like 'SOFTWARE\Classes\*') { $f.Store.DeleteValue($change.Path,$change.Name) }
+        }
+        foreach ($key in @(Get-ContourClassKeys | Sort-Object Length -Descending)) { [void]$f.Store.DeleteEmpty($key) }
+        Invoke-ProductRemoval $f.Store $f.Package @callbacks
+        Removed $f
+        Assert (-not @(Get-RenderContextEndpoints $f.Store).Count) 'Untracked or journal-less context survived full removal.'
+        Assert ((Read-ContextBackup $f.Package $f.A Remove).State -eq 'Clean') 'Missing journal cleanup was not backed up.'
+        ++$passed;Write-Output "PASS $mode removal with a missing context journal, absent engine and disconnected untracked output"
+    }
+    $f=New-Fixture;$callbacks=Callbacks $f.Package
+    $path=Join-Path $f.Package 'context-journal.json'
+    $retired=Read-SetupJson $path;$retired.State='Restored';Save-ContourJournal $retired $path
+    $userKey=(Get-ControlContextKeys $f.A)[2];$savedName=$script:ControlContextId+',4'
+    $f.Store.Write($userKey,$savedName,4,'01000000')
+    Fails { Invoke-ProductRemoval $f.Store $f.Package @callbacks }
+    Assert ($f.Store.Read($userKey,$savedName).Type -eq 4) 'A retired journal removed an unexpected replacement value.'
+    ++$passed;Write-Output 'PASS a completed journal cannot claim a replacement context'
+    foreach ($scope in @('Render','Capture','Component','OtherClass','ForeignValue')) {
         $f=New-Fixture -Shared;$callbacks=Callbacks $f.Package
         if ($scope -eq 'ForeignValue') {
             $f.Store.Write(('SOFTWARE\Classes\CLSID\'+$script:ClassIds[0]+'\InprocServer32'),'ThreadingModel',1,(ConvertTo-HexString 'External'))
@@ -134,8 +227,10 @@ try {
             $path='SOFTWARE\Classes\CLSID\{dddddddd-dddd-4ddd-8ddd-dddddddddddd}\InprocServer32'
             $f.Store.Create($path);$f.Store.Write($path,'',1,(ConvertTo-HexString $f.Plan.TargetDll))
         } else {
-            $path='SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\'+$scope+'\{dddddddd-dddd-4ddd-8ddd-dddddddddddd}\FxProperties'
-            $f.Store.Create($path);$f.Store.Write($path,$script:EffectPrefix+'1',1,(ConvertTo-HexString $script:ClassIds[0].ToLowerInvariant()))
+            $flow=if ($scope -eq 'Component') { 'Render' } else { $scope }
+            $clsid=if ($scope -eq 'Component') { $script:ComponentClassIds[1] } else { $script:ClassIds[0] }
+            $path='SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\'+$flow+'\{dddddddd-dddd-4ddd-8ddd-dddddddddddd}\FxProperties'
+            $f.Store.Create($path);$f.Store.Write($path,$script:EffectPrefix+'1',1,(ConvertTo-HexString $clsid.ToLowerInvariant()))
         }
         $before=$f.Store.Snapshot('SOFTWARE')
         Fails { Invoke-ProductRemoval $f.Store $f.Package @callbacks }

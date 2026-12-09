@@ -134,8 +134,7 @@ std::vector<Device> enumerate_devices() {
         d.available=d.state==DEVICE_STATE_ACTIVE; d.channels=0; d.rate=0;
         if (d.available) {
             try {
-                ComPtr<IPropertyStore> control;
-                if (SUCCEEDED(open_control_store(endpoint.Get(),&control))) {
+                if (const auto control=open_control_store_for_read(endpoint.Get())) {
                     const auto bytes=read_control_value(*control.Get(),preview_status_key,max_status_bytes);
                     d.contour_running=bytes && status_is_live(decode_status(*bytes),GetTickCount64());
                 }

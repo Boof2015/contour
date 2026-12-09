@@ -101,7 +101,7 @@ if(BUILD_TESTING)
     add_executable(contour-setup-tests "${PROJECT_SOURCE_DIR}/tests/setup_tests.cpp")
     contour_target(contour-setup-tests)
     target_link_libraries(contour-setup-tests PRIVATE contour-app-setup)
-    add_test(NAME desktop-setup-boundary COMMAND contour-setup-tests)
+    add_test(NAME desktop-setup-boundary COMMAND contour-setup-tests "${PROJECT_SOURCE_DIR}/tests/fixtures/inspection")
     add_test(NAME device-setup-recovery COMMAND powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File
         "${PROJECT_SOURCE_DIR}/tests/device_setup_tests.ps1"
         -BinaryDirectory $<TARGET_FILE_DIR:contour-apo>

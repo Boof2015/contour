@@ -52,11 +52,9 @@ ConnectionCheck AudioConnection::check(const std::wstring& id) {
     ComPtr<IMMDeviceEnumerator> enumerator;
     checked(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator)),"Cannot find audio devices");
     ComPtr<IMMDevice> device;checked(enumerator->GetDevice(id.c_str(),&device),"This device is unavailable");
-    ComPtr<IPropertyStore> control;
     // Opening this existing Contour context never installs an effect.
-    const auto opened=open_control_store(device.Get(),&control);
-    if (opened==E_NOTFOUND || opened==E_NOINTERFACE) { return {}; }
-    checked(opened,"Cannot read this device's Contour connection");
+    const auto control=open_control_store_for_read(device.Get());
+    if (!control) { return {}; }
     ComPtr<IAudioClient> client;checked(device->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(client.GetAddressOf())),"Cannot open this audio device");
     WAVEFORMATEX* raw=nullptr;checked(client->GetMixFormat(&raw),"Cannot read this device's audio format");
     const std::unique_ptr<WAVEFORMATEX,decltype(&CoTaskMemFree)> format(raw,CoTaskMemFree);

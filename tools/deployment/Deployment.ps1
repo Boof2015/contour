@@ -5,6 +5,7 @@ if (-not ('Contour.Deployment.RegistryStore' -as [type])) {
 }
 
 $script:ClassIds = @('{D1F3F732-FD5B-48AB-A989-5086B6FBEA37}', '{E841587D-E457-4F68-A425-C989A1DD8CFF}')
+$script:ComponentClassIds=@('{C96CE6C1-7F62-46A5-BDFF-46FCA19567AB}','{C2DB4B2B-8B4D-43C2-BCC3-A2B0D3E8FBA1}')
 $script:EffectPrefix = '{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},'
 $script:DisableEffects = '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5'
 $script:AudioSettings = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Audio'

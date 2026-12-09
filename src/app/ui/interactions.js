@@ -50,7 +50,14 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (e.key === 'Escape' && S.tray) { S.tray = false; render(); return; }
-  if (el.id === 'lnIn' && (e.key === 'Enter' || e.key === 'Escape')) { if (e.key === 'Escape') { el.value = L().name; } el.blur(); return; }
+  if (el.matches?.('[data-layer-name]') && (e.key === 'Enter' || e.key === 'Escape')) {
+    if(e.isComposing)return;
+    e.preventDefault();
+    if(e.key==='Escape')el.value=LAYERS()[+el.dataset.layerName].name;
+    const card=el.closest('[data-layer]');
+    if(card)card.focus({preventScroll:true});else el.blur();
+    return;
+  }
   if (el.matches && el.matches('.fld input')) {
     if (e.key === 'Enter') { el.blur(); return; }
     if (e.key === 'Escape') { el.dataset.skip = '1'; el.blur(); return; }
@@ -87,10 +94,10 @@ function cancelLayerDrag(){if(layerDrag)finishLayerDrag(false);}
 function finishLayerDrag(commit){
   const d=layerDrag;if(!d)return;
   layerDrag=null;cancelAnimationFrame(d.frame);
-  d.list.removeEventListener('pointermove',d.move);d.list.removeEventListener('pointerup',d.up);d.list.removeEventListener('pointercancel',d.cancel);d.list.removeEventListener('lostpointercapture',d.cancel);
+  document.removeEventListener('pointermove',d.move);document.removeEventListener('pointerup',d.up);document.removeEventListener('pointercancel',d.cancel);d.list.removeEventListener('lostpointercapture',d.lost);
   if(d.list.hasPointerCapture(d.id))d.list.releasePointerCapture(d.id);
   document.body.classList.remove('layer-dragging');
-  if(!d.active){if(commit){S.sel=d.from;S.band=0;render();$(`[data-layer="${d.from}"]`)?.focus({preventScroll:true});}return;}
+  if(!d.active){if(commit){selectLayer(d.card);d.card.focus({preventScroll:true});}return;}
   ignoreLayerClickUntil=Date.now()+250;
   const positions=captureLayerPositions(),to=[...d.list.children].indexOf(d.card);
   if(d.ghost)positions.set(LAYERS()[d.from],d.ghost.getBoundingClientRect());
@@ -117,6 +124,7 @@ document.addEventListener('pointerdown',e=>{
     d.frame=requestAnimationFrame(tick);
   };
   d.move=ev=>{
+    if(ev.pointerId!==d.id)return;
     d.x=ev.clientX;d.y=ev.clientY;
     if(!d.active){
       if(Math.hypot(d.x-d.startX,d.y-d.startY)<6)return;
@@ -126,11 +134,17 @@ document.addEventListener('pointerdown',e=>{
     }
     ev.preventDefault();update();
   };
-  d.up=()=>finishLayerDrag(true);d.cancel=()=>finishLayerDrag(false);
-  list.addEventListener('pointermove',d.move);list.addEventListener('pointerup',d.up);list.addEventListener('pointercancel',d.cancel);list.addEventListener('lostpointercapture',d.cancel);
-  // Capture from pointerdown so releasing outside the list also ends a click
-  // candidate that never crossed the drag threshold.
-  list.setPointerCapture(d.id);
+  d.up=ev=>{if(ev.pointerId===d.id)finishLayerDrag(true);};
+  d.cancel=ev=>{if(ev.pointerId===d.id)finishLayerDrag(false);};
+  d.lost=ev=>{if(ev.target===list)d.cancel(ev);};
+  // Capture only after the drag threshold. Ordinary clicks and double-clicks
+  // must keep their native card target, even when the first click selects it.
+  document.addEventListener('pointermove',d.move);document.addEventListener('pointerup',d.up);document.addEventListener('pointercancel',d.cancel);list.addEventListener('lostpointercapture',d.lost);
+});
+document.addEventListener('dblclick',e=>{
+  const card=e.target.closest('.layers [data-layer]');
+  if(!card||e.button!==0||e.target.closest('button,input')||S.modal||S.pop||Date.now()<ignoreLayerClickUntil)return;
+  beginLayerRename(card);
 });
 window.addEventListener('blur',cancelLayerDrag);
 

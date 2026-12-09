@@ -1,6 +1,7 @@
 // Real Chromium DOM/layout regression checks with a fake native host. The host
 // never enumerates devices, writes the profile library, or touches live audio.
 const fs=require('node:fs'),path=require('node:path'),http=require('node:http');
+const assert=require('node:assert/strict');
 const {runBrowser}=require('./headless_browser.cjs');
 const ui=path.resolve(process.argv[2]),work=path.resolve(process.argv[3]),preview=process.argv.includes('--preview');
 const edge=[process.env.CONTOUR_TEST_BROWSER,path.join(process.env['ProgramFiles(x86)']||'', 'Microsoft/Edge/Application/msedge.exe'),path.join(process.env.ProgramFiles||'', 'Microsoft/Edge/Application/msedge.exe')].find(p=>p&&fs.existsSync(p));
@@ -18,6 +19,7 @@ const fixture=()=>{
   let startWithWindows=false;
   state.devices.push({id:'test-second',name:'Second test device',channels:2,rate:48000,mask:3,available:true},{id:'test-disconnected',name:'Disconnected test device',channels:0,rate:0,mask:0,available:false,state:8});
   const installed=new Set(['test-output']);
+  Object.assign(state.editor.work.layers[1],{on:false,all:false,mask:2});
   let engineUpdate=new URL(location.href).searchParams.has('engine-update');
   if(new URL(location.href).searchParams.has('frame'))window.addEventListener('load',()=>windowState({custom:true,maximized:false}));
   if(engineUpdate)window.addEventListener('load',()=>openSettings('outputs'));
@@ -31,6 +33,7 @@ const fixture=()=>{
     installed.delete('test-output');state.editor=null;state.status={endpoint:'unavailable'};
     state.devices[0].name='Speakers (Steam Streaming Speakers)';
   }
+  const undoHistory=[];
   let receive;window.testEdits=[];window.testRequests=[];window.testState=state;
   window.chrome.webview={addEventListener:(_,fn)=>receive=fn,postMessage:body=>{
     const r=JSON.parse(body);window.testRequests.push(r);let data=state;
@@ -41,7 +44,8 @@ const fixture=()=>{
       if(r.action==='state'&&window.holdInformation){window.releaseInformation=()=>receive({data:{requestId:r.requestId,ok:true,data}});return;}
       if(r.action==='copy'&&window.failCopy){setTimeout(()=>receive({data:{requestId:r.requestId,ok:false,error:'Clipboard is busy'}}),0);return;}
     }
-    if(r.op==='edit'){state.editor.work=r.work;state.editor.revision++;state.editor.dirty=true;window.testEdits.push(structuredClone(r.work));}
+    if(r.op==='edit'){undoHistory.push(state.editor.work);state.editor.work=r.work;state.editor.revision++;state.editor.dirty=true;state.editor.undo=true;window.testEdits.push(structuredClone(r.work));}
+    if(r.op==='undo'&&undoHistory.length){state.editor.work=undoHistory.pop();state.editor.revision++;state.editor.undo=undoHistory.length>0;}
     if(r.op==='eq')state.eqEnabled=r.enabled;
     if(r.op==='device'&&window.holdDeviceSwitch)state.closing={state:'waiting',switching:true};
     if(r.op==='preferences'){for(const key of ['startInTray','closeToTray'])if(key in r)state[key]=r[key];}
@@ -85,7 +89,9 @@ const fixture=()=>{
     if(r.op==='setup'&&r.action==='Remove'&&window.holdRemoval)data={endpoint:r.endpoint,busy:true,state:'removing',canInstall:false,canRemove:false};
     if(r.op==='setup'&&['Update','RecoverUpdate'].includes(r.action)&&window.holdUpdate)data={endpoint:r.endpoint,busy:true,state:r.action==='Update'?'updating':'recovering',canInstall:false,canRemove:false};
     if(r.op==='setup'&&r.action==='Inspect'&&window.holdInspection)data={endpoint:r.endpoint,busy:true,state:'checking',canInstall:false,canRemove:false};
-    if(r.op==='import')data={valid:true,issues:[],layer:{name:'Imported',all:true,mask:0,gain:0,on:true,filters:[filter(-3)]}};
+    if(r.op==='import')data=r.text.startsWith('Include:')
+      ? {valid:false,issues:[{error:true,line:1,message:'Unsupported command'}],layer:null}
+      : {valid:true,issues:[],layer:{name:'Imported',all:true,mask:0,gain:-2,on:true,filters:[filter(-3)]}};
     if(!Number.isSafeInteger(r.requestId))throw Error('Missing numeric bridge request identity');
     setTimeout(()=>receive({data:{requestId:r.requestId,ok:true,data:structuredClone(data)}}),0);
   }};
@@ -99,6 +105,29 @@ const checks=async()=>{
   try{
     for(let i=0;i<50&&!P();i++)await wait(20);
     assert(P(),'Editor did not load');
+    const sidebarName=()=>$('.layers input[data-layer-name]');
+    const dblclick=el=>el.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,button:0,detail:2}));
+    const originalNames=LAYERS().map(layer=>layer.name);
+    const nameField=sidebarName();
+    assert(nameField&&document.activeElement===nameField&&nameField.value==='B'&&nameField.selectionStart===0&&nameField.selectionEnd===1,'Double-click did not select the full sidebar name');
+    assert(S.sel===1&&!L().on&&nameField.maxLength===120,'Renaming a disabled layer changed its state or the name limit');
+    nameField.value='  Room left  ';nameField.dispatchEvent(new Event('input',{bubbles:true}));await wait(50);
+    assert(window.testRequests.some(r=>r.op==='recovery_input'&&r.work?.layers[1].name==='Room left')&&window.testEdits.length===0,'Typing a sidebar name did not use recovery-only edits');
+    key(nameField,'Enter');await flush();
+    assert(!sidebarName()&&$('.layers .sel .nm').textContent==='Room left'&&$('#lnIn').value==='Room left'&&window.testEdits.length===1,'Enter did not commit one trimmed rename to both views');
+    for(const [text,finishKey] of [['Discard me','Escape'],['  ','Enter'],['Room left','Enter']]){
+      dblclick($('.layers .sel .mt'));sidebarName().value=text;key(sidebarName(),finishKey);
+      assert(!sidebarName()&&document.activeElement===$('.layers .sel'),'Ending a rename did not return focus to the card');
+    }
+    await flush();assert(L().name==='Room left'&&window.testEdits.length===1,'A cancelled, blank or unchanged rename edited the draft');
+    dblclick($('.layers .sel .mt'));sidebarName().value=originalNames[1];
+    const saveButton=$('#pbox [data-act="save"]'),nextCard=$('[data-layer="0"]');
+    nextCard.focus();nextCard.click();await flush();
+    assert(S.sel===0&&$('#lnIn').value===originalNames[0]&&window.testEdits.length===2&&LAYERS().every((l,i)=>l.name===originalNames[i]),'Blur renamed or selected the wrong layer');
+    assert(saveButton===$('#pbox [data-act="save"]'),'Committing a rename on blur replaced the Save button before it could receive a click');
+    for(const control of $$('[data-layer="1"] button'))dblclick(control);
+    assert(!sidebarName()&&S.sel===0,'Double-clicking a layer control opened rename');
+    results.push('Double-click renames a disabled layer inline; Enter and blur commit once; Escape, blank names and card controls preserve the draft');
     $('#profileBtn').click();$('[data-prof="test-profile"]').click();await wait(60);
     let selected=window.testRequests.find(r=>r.op==='select');
     assert(selected?.id==='test-profile'&&Number.isSafeInteger(selected.requestId),'Profile menu lost entity or reply identity');
@@ -107,7 +136,7 @@ const checks=async()=>{
     assert(selected?.id==='test-output'&&Number.isSafeInteger(selected.requestId),'Output menu lost entity or reply identity');
     assert(!S.pop&&!replies.size,'Selection stranded the command queue');
     results.push('Profile and output menu selections retain separate entity and reply IDs, and the command queue drains');
-    openImport('new');
+    $('[data-act="import"]').click();
     const area=$('#impText'),name=$('#impName'),canvas=$('#impGraph'),dialogNode=$('.dlg');
     area.value=Array.from({length:60},(_,i)=>'Filter '+i+' test text').join('\n');area.dispatchEvent(new Event('input'));await wait(250);
     name.value='Room right';name.dispatchEvent(new Event('input'));
@@ -121,6 +150,62 @@ const checks=async()=>{
     $('#impChBtn').click();key($('#pop button'),'Escape');assert(!$('#pop')&&$('.dlg')===dialogNode,'Escape dismissed the import');
     assert(document.activeElement===$('#impChBtn'),'Escape did not restore trigger focus');
     modalAct('cancel');results.push('Import keeps dialog, textarea, selection, scroll, name and canvas while channels change');
+
+    {
+      const dragFiles=(node,type,files)=>{
+        const dataTransfer=new DataTransfer();
+        for(const file of files)dataTransfer.items.add(file);
+        return node.dispatchEvent(new DragEvent(type,{dataTransfer,bubbles:true,cancelable:true}));
+      };
+      const source='Preamp: -2 dB\nFilter 1: ON PK Fc 1000 Hz Gain -3 dB Q 1';
+      const file=new File([source],'room.TXT');
+      $('[data-layer="1"]').click();
+      const before=rawWork(),edits=window.testEdits.length,expected=structuredClone(before);
+      expected.layers[1].gain=-2;expected.layers[1].filters[0].gain=-3;
+      dragFiles($('#graph'),'dragover',[file]);
+      assert($('#layerEditor').classList.contains('file-hover'),'File drag did not highlight the open layer');
+      dragFiles($('#bands'),'dragleave',[file]);
+      assert(!$('.file-hover'),'Leaving the layer kept it highlighted');
+      const rejectedDrops=[
+        [[file,file],'one filter file'],
+        [[new File(['x'],'profile.contour')],'.txt'],
+        [[new File([new Uint8Array(1024*1024+1)],'large.txt')],'1 MiB']
+      ];
+      for(const [files,message] of rejectedDrops){
+        dragFiles($('#bands'),'drop',files);
+        assert(!S.modal&&$('#toast').textContent.includes(message),'Invalid file drop was accepted or unexplained');
+      }
+      dragFiles($('.side'),'drop',[file]);
+      assert(!S.modal,'A drop in the sidebar targeted the open layer');
+      dragFiles($('#bands'),'drop',[new File(['Include: other.txt'],'bad.txt')]);await wait(50);
+      assert($('#impGo').disabled&&$('#impIss').textContent.includes('line 1'),'Invalid PEQ could be committed or lost the parser error');
+      $('[data-mb="cancel"]').click();
+      dragFiles($('#graph'),'drop',[file]);await wait(50);
+      assert($('#impText').value===source&&$('#impName').value==='B'&&$('#impGo').textContent==='Replace filters'&&!$('#impGo').disabled,'Drop did not preview the file for the open layer');
+      let finishRead;
+      const delayedRead=updateImport({text:()=>new Promise(resolve=>finishRead=resolve)});
+      assert($('#impGo').disabled,'Previous preview could be applied while reading the next file');
+      $('[data-mb="cancel"]').click();
+      assert(window.testEdits.length===edits&&JSON.stringify(rawWork())===JSON.stringify(before),'Preview or cancellation modified the draft');
+      dragFiles($('#bands'),'drop',[file]);await wait(50);
+      finishRead('stale file contents');await delayedRead;
+      assert($('#impText').value===source&&!$('#impGo').disabled,'Cancelled file read overwrote the next preview');
+      await updateImport({text:async()=>{throw Error('File is unreadable');}});
+      assert($('#impGo').disabled&&$('#impIss').textContent.includes('unreadable'),'Failed file read left a valid preview');
+      dragFiles($('#impSrc'),'drop',[file]);await wait(50);
+      $('#impGo').click();await flush();
+      assert(S.sel===1&&window.testEdits.length===edits+1&&JSON.stringify(rawWork())===JSON.stringify(expected),'Replacement did not make exactly one targeted edit');
+      await command('undo',{},true);
+      assert(JSON.stringify(rawWork())===JSON.stringify(before),'One undo did not restore the original layer');
+      dragFiles($('#graph'),'drop',[file]);await wait(50);
+      selectLayer($('[data-layer="0"]'));$('#impGo').click();
+      assert(!S.modal&&window.testEdits.length===edits+1,'Stale preview replaced a different layer');
+      $('[data-act="import"]').click();dragFiles($('#impSrc'),'drop',[file]);await wait(50);
+      $('#impGo').click();await flush();
+      assert(S.sel===before.layers.length&&L().name==='Imported EQ'&&L().gain===-2,'Sidebar import did not create a new layer');
+      await command('undo',{},true);$('[data-layer="0"]').click();
+      results.push('Dropping a single .txt previews the open layer, validates input, replaces only on confirmation, and undoes in one step; sidebar import still creates a layer');
+    }
 
     $('#type-0').click();assert(!document.querySelector('select[data-type]'),'Native filter select remains');
     assert(document.activeElement.getAttribute('aria-selected')==='true','Filter menu did not focus current type');
@@ -168,7 +253,7 @@ const checks=async()=>{
     assert(LAYERS().map(l=>l.name).join('')==='BCA','Drop did not reorder layers');
     assert(L().name==='A','Drop changed the selected layer');
     assert(window.testEdits.length===count+1,'Drop was not a single native edit');
-    assert(!$('.layer-drag-ghost')&&!layerDrag,'Drag cleanup left a floating layer');
+    assert(!$('.layer-drag-ghost')&&!layerDrag&&!sidebarName(),'Drop left a floating layer or opened rename');
     list=prepare();card=list.children[0];r=card.getBoundingClientRect();bottom=list.children[2].getBoundingClientRect();count=window.testEdits.length;
     pointer(card,'pointerdown',r.left+30,r.top+20);pointer(list,'pointermove',r.left+30,bottom.bottom-10);key(list,'Escape');await wait(30);
     assert(LAYERS().map(l=>l.name).join('')==='BCA'&&window.testEdits.length===count,'Cancelled drag changed EQ');
@@ -463,14 +548,47 @@ const server=http.createServer((req,res)=>{
     res.setHeader('Content-Type','text/html');res.end(html);return;
   }
   if(url.pathname==='/fixture.js'){res.setHeader('Content-Type','text/javascript');res.end(`(${fixture.toString()})();`);return;}
-  if(url.pathname==='/checks.js'){res.setHeader('Content-Type','text/javascript');res.end(`(${checks.toString()})();`);return;}
+  if(url.pathname==='/checks.js'){res.setHeader('Content-Type','text/javascript');res.end(`window.runChecks=${checks.toString()};`);return;}
   const relative=url.pathname.slice(1);if(!['boot.js','editor.js','settings.js','app.js','interactions.js','styles.css','wordmark.svg','fonts/Manrope.ttf'].includes(relative)){res.writeHead(404).end();return;}
   res.setHeader('Content-Type',mime[path.extname(relative)]);res.end(fs.readFileSync(path.join(ui,relative)));
 });
+// Use Chromium's mouse dispatch so pointer capture and the first selection
+// render can affect the target of the second click just as they do in WebView2.
+async function interactWithEditor(send){
+  const evaluate=async expression=>{
+    const reply=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});
+    if(reply.exceptionDetails)throw Error(reply.exceptionDetails.exception?.description||reply.exceptionDetails.text);
+    return reply.result.value;
+  };
+  let point;
+  while(!point){
+    point=await evaluate(`(() => {
+      const r=document.querySelector('[data-layer="1"] .nm')?.getBoundingClientRect();
+      return window.runChecks && r ? {x:r.left+r.width/2,y:r.top+r.height/2} : null;
+    })()`);
+    if(!point)await new Promise(resolve=>setTimeout(resolve,25));
+  }
+  // Let Chromium construct the external File and expose its contents on drop.
+  const filename=path.join(__dirname,'fixtures','peq','first-pair.txt');
+  const graph=await evaluate("(() => {const r=$('#graph').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};})()");
+  const data={items:[],files:[filename],dragOperationsMask:1};
+  for(const type of ['dragEnter','dragOver','drop'])await send('Input.dispatchDragEvent',{type,...graph,data});
+  const preview=await evaluate(`(async()=>{
+    for(let i=0;i<100&&!S.modal?.result;i++)await new Promise(r=>setTimeout(r,20));
+    return {text:document.querySelector('#impText')?.value,valid:S.modal?.result?.valid,edits:window.testEdits.length};
+  })()`);
+  assert.deepEqual(preview,{text:fs.readFileSync(filename,'utf8').replace(/\r\n/g,'\n'),valid:true,edits:0},'External file did not reach the replacement preview');
+  await evaluate("document.querySelector('[data-mb=cancel]').click()");
+  for(const clickCount of [1,2]){
+    for(const type of ['mousePressed','mouseReleased'])await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount});
+    if(clickCount===1)assert.equal(await evaluate("S.sel===1 && !document.querySelector('.sidebar-name')"),true,'A single click must only select the layer');
+  }
+  await evaluate('void window.runChecks()');
+}
 server.listen(0,'127.0.0.1',async()=>{
   if(preview){console.log(`Offline UI fixture: http://127.0.0.1:${server.address().port}/`);return;}
   try{
-    const result=JSON.parse(await runBrowser({edge,profile,url:`http://127.0.0.1:${server.address().port}/`,resultId:'test-results'}));
+    const result=JSON.parse(await runBrowser({edge,profile,url:`http://127.0.0.1:${server.address().port}/`,resultId:'test-results',interact:interactWithEditor}));
     for(const check of result.checks)console.log('PASS '+check);
     if(!result.passed)throw Error(result.error);
   }catch(error){console.error(error);process.exitCode=1;}

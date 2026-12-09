@@ -1,5 +1,6 @@
 #include "setup.h"
 #include <shellapi.h>
+#include <wrl/wrappers/corewrappers.h>
 #include <algorithm>
 
 namespace contour::app {
@@ -14,6 +15,47 @@ std::filesystem::path powershell() {
     const auto n=GetSystemDirectoryW(system,MAX_PATH);
     if (!n || n>=MAX_PATH) { throw std::runtime_error("Cannot find Windows setup host"); }
     return std::filesystem::path(system)/L"WindowsPowerShell/v1.0/powershell.exe";
+}
+struct InspectionPipe {
+    Microsoft::WRL::Wrappers::FileHandle reader,writer;
+    explicit InspectionPipe(SECURITY_ATTRIBUTES& security) {
+        HANDLE read=nullptr,write=nullptr;
+        if (!CreatePipe(&read,&write,&security,0)) { throw std::runtime_error("Cannot open setup inspection pipe"); }
+        reader.Attach(read);
+        writer.Attach(write);
+        if (!SetHandleInformation(read,HANDLE_FLAG_INHERIT,0)) { throw std::runtime_error("Cannot protect setup pipe"); }
+    }
+};
+
+// Read the bytes currently available, including any beyond the retention limit.
+// Taking a snapshot lets the UI thread poll the other pipe and check the timeout.
+bool drain_pipe(HANDLE pipe,std::string& text,std::size_t limit) {
+    DWORD available=0;
+    if (!PeekNamedPipe(pipe,nullptr,0,nullptr,&available,nullptr)) { return false; }
+    bool truncated=false;
+    while (available) {
+        char buffer[4096];
+        DWORD read=0;
+        if (!ReadFile(pipe,buffer,std::min<DWORD>(available,sizeof(buffer)),&read,nullptr) || !read) { break; }
+        const auto keep=std::min<std::size_t>(read,limit-text.size());
+        text.append(buffer,keep);
+        if (keep<read) { truncated=true; }
+        available-=read;
+    }
+    return truncated;
+}
+
+std::string inspection_diagnostic(const std::string& bytes,bool truncated) {
+    // A native error or the 4 KiB cutoff may leave an invalid UTF-8 sequence.
+    std::wstring message(bytes.size(),L'\0');
+    if (!bytes.empty()) {
+        const auto size=static_cast<int>(bytes.size());
+        message.resize(MultiByteToWideChar(CP_UTF8,0,bytes.data(),size,message.data(),size));
+        const auto end=message.find_last_not_of(L" \t\r\n");
+        message.resize(end==message.npos ? 0 : end+1);
+    }
+    if (truncated) { message+=L"\n[Diagnostic output truncated]"; }
+    return utf8(message);
 }
 }
 bool valid_setup_endpoint(std::wstring_view endpoint) {
@@ -47,27 +89,36 @@ DeviceSetup::~DeviceSetup() {
 void DeviceSetup::close_process() {
     if (process_) { CloseHandle(process_); process_=nullptr; }
     if (output_) { CloseHandle(output_); output_=nullptr; }
+    if (error_output_) { CloseHandle(error_output_); error_output_=nullptr; }
 }
 void DeviceSetup::failed(const std::string& detail) {
-    state_={{"endpoint",utf8(endpoint_)},{"state","blocked"},{"detail",detail},{"notice",notice_},
-        {"busy",false},{"canInstall",false},{"canRemove",false}};
+    finish_report({{"endpoint",utf8(endpoint_)},{"state","blocked"},{"detail",detail},{"canInstall",false},{"canRemove",false}});
+}
+void DeviceSetup::finish_report(Json report) {
+    const auto diagnostic=inspection_diagnostic(error_text_,error_truncated_);
+    if (!diagnostic.empty()) { report["inspectionDiagnostic"]=diagnostic; }
+    report["busy"]=false;
+    report["notice"]=notice_;
+    state_=std::move(report);
     reports_[endpoint_]=state_;
 }
 void DeviceSetup::inspect() {
+    text_.clear();
+    error_text_.clear();
+    error_truncated_=false;
     const auto exe=powershell();
     auto command=quote(exe.wstring())+L" "+setup_arguments(directory_/L"setup/contour-setup.ps1",endpoint_,"Inspect");
-    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE}; HANDLE writer=nullptr;
-    if (!CreatePipe(&output_,&writer,&security,0)) { throw std::runtime_error("Cannot open setup report pipe"); }
-    if (!SetHandleInformation(output_,HANDLE_FLAG_INHERIT,0)) { CloseHandle(writer); close_process(); throw std::runtime_error("Cannot protect setup pipe"); }
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES),nullptr,TRUE};
+    InspectionPipe output(security),errors(security);
     STARTUPINFOW startup{}; startup.cb=sizeof(startup); startup.dwFlags=STARTF_USESTDHANDLES;
-    startup.hStdOutput=writer; startup.hStdError=writer;
+    startup.hStdOutput=output.writer.Get(); startup.hStdError=errors.writer.Get();
     startup.hStdInput=CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&security,OPEN_EXISTING,0,nullptr);
     PROCESS_INFORMATION child{};
     const bool ok=CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,directory_.c_str(),&startup,&child)!=FALSE;
     if (startup.hStdInput!=INVALID_HANDLE_VALUE) { CloseHandle(startup.hStdInput); }
-    CloseHandle(writer);
-    if (!ok) { close_process(); throw std::runtime_error("Cannot start device inspection"); }
-    process_=child.hProcess; CloseHandle(child.hThread); inspecting_=true; started_=GetTickCount64(); text_.clear();
+    if (!ok) { throw std::runtime_error("Cannot start device inspection"); }
+    output_=output.reader.Detach(); error_output_=errors.reader.Detach();
+    process_=child.hProcess; CloseHandle(child.hThread); inspecting_=true; started_=GetTickCount64();
     state_={{"endpoint",utf8(endpoint_)},{"state","checking"},{"detail","Checking this output..."},
         {"busy",true},{"canInstall",false},{"canRemove",false},{"notice",notice_}};
 }
@@ -99,14 +150,8 @@ Json DeviceSetup::request(HWND owner,std::wstring endpoint,std::string action) {
 bool DeviceSetup::poll() {
     if (!process_) { return false; }
     const auto drain=[&]() {
-        DWORD available=0;
-        while (PeekNamedPipe(output_,nullptr,0,nullptr,&available,nullptr) && available) {
-            char buffer[4096]; DWORD read=0;
-            if (!ReadFile(output_,buffer,std::min<DWORD>(available,sizeof(buffer)),&read,nullptr) || !read) { break; }
-            text_.append(buffer,read);
-            if (text_.size()>65536) { return false; }
-        }
-        return true;
+        if (drain_pipe(error_output_,error_text_,4096)) { error_truncated_=true; }
+        return !drain_pipe(output_,text_,65536);
     };
     if (inspecting_) {
         if (!drain()) { TerminateProcess(process_,1); close_process(); failed("Device inspection returned an oversized report"); return true; }
@@ -121,13 +166,14 @@ bool DeviceSetup::poll() {
         try { inspect(); } catch (const std::exception& e) { failed(e.what()); }
         return true;
     }
-    try {
-        auto report=Json::parse(text_);
-        if (report.at("endpoint")!=utf8(endpoint_) || !report.at("canInstall").is_boolean() || !report.at("canRemove").is_boolean()) { throw std::runtime_error("Invalid setup report"); }
+    auto report=Json::parse(text_,nullptr,false);
+    if (!report.contains("endpoint") || report["endpoint"]!=utf8(endpoint_) ||
+        !report["canInstall"].is_boolean() || !report["canRemove"].is_boolean()) {
+        failed("Device inspection returned no usable setup report (exit code "+std::to_string(code)+").");
+    } else {
         if (code!=0) { report["canInstall"]=false; report["canRemove"]=false;report["canUpdate"]=false;report["canRecoverUpdate"]=false; }
-        report["busy"]=false; report["notice"]=notice_; state_=std::move(report);
-        reports_[endpoint_]=state_;
-    } catch (...) { failed("Cannot read the setup report. Check that the complete setup package is beside Contour.exe."); }
+        finish_report(std::move(report));
+    }
     return true;
 }
 }

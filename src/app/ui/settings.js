@@ -110,7 +110,8 @@ function installationView(gate){
   };
   const [title,detail,action]=messages[gate],s=setupReports.get(APP.device);
   const unsupported=gate==='not_installed'&&s&&!s.busy&&!s.canInstall;
-  return `<main class="welcome installation-view" aria-labelledby="installationTitle"><h2 id="installationTitle">${esc(title)}</h2><p role="status">${esc(unsupported?deviceMessage(D(),s):detail)}</p>${action?`<button class="prim" data-act="device-setup">${unsupported?'Manage device':action}</button>`:''}</main>`;
+  const status=unsupported||s?.reason==='context_repair'||s?.reason==='context_conflict'?deviceMessage(D(),s):detail;
+  return `<main class="welcome installation-view" aria-labelledby="installationTitle"><h2 id="installationTitle">${esc(title)}</h2><p role="status">${esc(status)}</p>${action?`<button class="prim" data-act="device-setup">${unsupported?'Manage device':action}</button>`:''}</main>`;
 }
 function installationLabel(s){
   if(s?.busy)return {installing:'Installing…',removing:'Uninstalling…',updating:'Updating…',recovering:'Recovering…'}[s.state]||'Checking…';
@@ -161,6 +162,8 @@ function deviceMessage(d,s){
   if(s?.state==='installing')return 'Installing Contour on this device. Audio will return when installation finishes.';
   if(s?.state==='removing')return 'Uninstalling Contour from this device. Your profiles will be kept.';
   if(s?.busy)return 'Checking this device…';
+  if(s?.reason==='context_repair'&&s.canInstall)return s.detail;
+  if(s?.reason==='context_conflict'||s?.reason==='product_removal')return s.detail;
   if(installation(s)==='incomplete')return 'The installation needs attention. Uninstall it before trying again.';
   if(!d.available)return d.state===2?'Enable this device in Windows to use it with Contour.':'Reconnect this device to use it with Contour.';
   if(installation(s)==='installed'){
@@ -182,7 +185,7 @@ function deviceDetails(d,s){
   const actions=confirm?`<div class="install-review"><h2>Uninstall Contour from this device?</h2><p>Your profiles will be kept. Windows will ask for administrator approval. Audio will briefly stop during removal.</p><div class="settings-actions"><button class="settings-button" data-setup-act="cancel">Cancel</button><button class="settings-button primary" data-setup-act="confirm" ${busy?'disabled':''}>Uninstall</button></div></div>`:`${canInstall?'<p class="settings-notice">Windows will ask for administrator approval. Audio will briefly stop during installation.</p>':''}${compatibility}<div class="settings-actions">${canInstall?`<button class="settings-button primary" data-setup-act="install" ${busy?'disabled':''}>Install</button>`:''}${installed&&d.available?'<button class="settings-button primary" data-setup-act="open-eq">Open EQ</button>':''}${s?.canRemove?'<button class="settings-button" data-setup-act="uninstall">Uninstall</button>':''}<button class="settings-button" data-setup-act="check" ${busy?'disabled':''}>Check again</button></div>`;
   const errors=(APP.masterIssues||[]).filter(x=>x.device===d.id).map(x=>x.detail);
   const runtime=d.id===APP.device?APP.status:null;
-  const diagnostics=[s?.detail,s?.notice,s?.engineDetail,s?.installedEngine?`Installed engine: ${s.installedEngine}`:'',d.connection?.detail,...errors,runtime?.detail,runtime?.previewDetail,runtime?.copyDetail].filter(Boolean);
+  const diagnostics=[s?.detail,s?.inspectionDiagnostic,s?.notice,s?.engineDetail,s?.installedEngine?`Installed engine: ${s.installedEngine}`:'',d.connection?.detail,...errors,runtime?.detail,runtime?.previewDetail,runtime?.copyDetail].filter(Boolean);
   const controls=pendingSetup?.endpoint===d.id?'<div class="settings-actions"><button class="settings-button" data-setup-act="cancel-pending">Cancel</button></div>':setupOperation?.endpoint===d.id?'':!s?.busy||s.state==='checking'?actions:'';
   return `<p class="device-explanation" role="status">${esc(deviceMessage(d,s))}</p>${s?.notice?`<p class="settings-notice">${esc(s.notice)}</p>`:''}${controls}<details class="troubleshooting"><summary>Troubleshooting details</summary><p>${esc(d.name)}</p><p class="technical-id">${esc(d.id)}</p>${runtime?`<p>Saved EQ: ${esc(runtime.saved||'Not checked')}<br>Running EQ: ${esc(runtime.running||'Not checked')}</p>`:''}${diagnostics.map(x=>`<p>${esc(x)}</p>`).join('')}</details>`;
 }
